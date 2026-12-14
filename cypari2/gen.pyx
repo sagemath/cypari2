@@ -1608,10 +1608,11 @@ cdef class Gen(Gen_base):
             raise IndexError("index (%s) must be between 0 and %s" % (i, glength(self.g)-1))
 
         if typ(self.g) == t_LIST:
-            if not is_universal_constant(x.g):
-                self.fixGEN()
-            # listput stores a clone of its argument, owned by the list;
+            # listput allocates the data block and the element clone of
+            # the list, which a list left on the stack would leak, even
+            # for a universal constant. The clone is owned by the list;
             # a read of a list returns a copy.
+            self.fixGEN()
             listput(self.g, x.g, i+1)
             return
 

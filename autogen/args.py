@@ -244,6 +244,19 @@ class PariArgumentGEN(PariArgumentObject):
     def call_code(self):
         return self.tmpname
 
+class PariArgumentGENInPlace(PariArgumentGEN):
+    """
+    A GEN that PARI changes in place (prototype code ``W``).
+
+    PARI allocates the data block and the element clones of a list
+    changed in place with ``newblock``/``gclone``, which only
+    ``gunclone_deep`` of a clone frees; a list left on the stack would
+    leak them. The object is moved to the PARI heap before the call.
+    """
+    def convert_code(self):
+        s = PariArgumentGEN.convert_code(self)
+        return s + "        (<Gen>{name}).fixGEN()\n".format(name=self.name)
+
 class PariArgumentString(PariArgumentObject):
     def _typerepr(self):
         return "str"
@@ -361,7 +374,7 @@ class PariArgumentGENPointer(PariArgumentObject):
 
 pari_arg_types = {
         'G': PariArgumentGEN,
-        'W': PariArgumentGEN,
+        'W': PariArgumentGENInPlace,
         'r': PariArgumentString,
         's': PariArgumentString,
         'L': PariArgumentLong,

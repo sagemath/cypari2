@@ -153,3 +153,71 @@ def test_matrix_entry_after_write_through_column_read():
         print(M)
     ''')
     assert out == ['5', '[5, 2; 3, 4]']
+
+
+def test_listput_leak():
+    out = run('''
+        def f(i):
+            L = pari.List()
+            L.listput(pari(i)**100)
+        f(0)
+        start = heap()
+        for i in range(100):
+            f(i)
+        print(heap() == start)
+    ''')
+    assert out == ['True']
+
+
+def test_listinsert_leak():
+    out = run('''
+        def f(i):
+            L = pari.List()
+            L.listinsert(pari(i)**100, 1)
+        f(0)
+        start = heap()
+        for i in range(100):
+            f(i)
+        print(heap() == start)
+    ''')
+    assert out == ['True']
+
+
+def test_mapput_leak():
+    out = run('''
+        def f(i):
+            M = pari('Map()')
+            M.mapput(i, pari(i)**100)
+        f(0)
+        start = heap()
+        for i in range(100):
+            f(i)
+        print(heap() == start)
+    ''')
+    assert out == ['True']
+
+
+def test_list_setitem_constant_leak():
+    out = run('''
+        def f():
+            L = pari.List([1, 2, 3])
+            L[0] = 0
+        f()
+        start = heap()
+        for i in range(100):
+            f()
+        print(heap() == start)
+    ''')
+    assert out == ['True']
+
+
+def test_listput_on_list_with_stack_data():
+    out = run('''
+        start = heap()
+        L = pari.List([1, 2, 3])
+        L.listput(5)
+        print(L)
+        del L
+        print(heap() == start)
+    ''')
+    assert out == ['List([1, 2, 3, 5])', 'True']
