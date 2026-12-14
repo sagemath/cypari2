@@ -140,6 +140,40 @@ cdef extern from *:
     GEN old_nfbasis(GEN x, GEN * y, GEN p)
 
 
+cdef inline Gen Gen_new_ref(GEN g, GEN owner):
+    """
+    Return a ``Gen`` for ``g``, a component of the heap block ``owner``
+    (``NULL`` for a component of a universal constant), owning one count
+    on the block that holds ``g``.
+
+    A component that is a clone is a block of its own, held by its slot
+    and released when the slot is overwritten: the ``Gen`` takes its
+    count on ``g``. Any other component lies inside ``owner``.
+    """
+    if isclone(g):
+        gclone_refc(g)
+        return Gen_new(g, g)
+    if owner is not NULL:
+        gclone_refc(owner)
+    return Gen_new(g, owner)
+
+
+cdef inline void release_slot(GEN old) noexcept:
+    """
+    Release the reference held by a slot of a container that was just
+    overwritten.
+
+    A clone in a slot was stored by ``Gen.__setitem__``, which took one
+    count on it for the slot: that count is released here. Any other
+    component lies inside the container; it is left alone even if it
+    holds clones itself, since a ``Gen`` read earlier from it owns a
+    count on the container only and still reaches those clones through
+    its own slots.
+    """
+    if isclone(old):
+        gunclone_deep(old)
+
+
 @cython.trashcan(True)
 cdef class Gen(Gen_base):
     """
@@ -170,7 +204,13 @@ cdef class Gen(Gen_base):
         In this case, ``g`` should point to some location in the memory
         allocated by ``self``. This will not allocate any new memory:
         the newly returned ``Gen`` will point to the memory allocated
-        for ``self``.
+        for ``self``, and owns one count on the heap block holding it.
+
+        That block is ``g`` itself when ``g`` is a clone (a reference
+        stored by :meth:`__setitem__`), and the block of ``self``
+        otherwise. A clone stored in a slot is a block of its own, which
+        overwriting the slot releases: a ``Gen`` owning a count on
+        ``self`` only would then point to freed memory.
 
         .. NOTE::
 
@@ -196,9 +236,7 @@ cdef class Gen(Gen_base):
         if is_on_stack(g):
             raise ValueError("new_ref() called with GEN which does not belong to parent")
 
-        if self.address is not NULL:
-            gclone_refc(self.address)
-        return Gen_new(g, self.address)
+        return Gen_new_ref(g, self.address)
 
     cdef GEN fixGEN(self) except NULL:
         """
@@ -1325,6 +1363,7 @@ cdef class Gen(Gen_base):
         cdef Py_ssize_t i, j, k
         cdef object ind
         cdef int pari_type
+        cdef GEN col
 
         pari_type = typ(self.g)
 
@@ -1345,8 +1384,11 @@ cdef class Gen(Gen_base):
                 return self.itemcache[ind]
             else:
                 # Create a new Gen as child of self
-                # and store it in itemcache
-                val = self.new_ref(gmael(self.fixGEN(), j+1, i+1))
+                # and store it in itemcache. The column may be a clone
+                # stored by M[j] = col, then the entry lies in that block.
+                col = gel(self.fixGEN(), j+1)
+                val = Gen_new_ref(gel(col, i+1),
+                                  col if isclone(col) else self.address)
                 self.cache(ind, val)
                 return val
 
@@ -1515,6 +1557,7 @@ cdef class Gen(Gen_base):
         <... 'cypari2.gen.Gen'>
         """
         cdef Py_ssize_t i, j
+        cdef GEN old
         cdef Gen x = objtogen(y)
 
         if isinstance(n, tuple):
@@ -1536,7 +1579,9 @@ cdef class Gen(Gen_base):
             if not is_universal_constant(x.g):
                 self.fixGEN()
             xt = x.ref_target()
+            old = gcoeff(self.g, i+1, j+1)
             set_gcoeff(self.g, i+1, j+1, xt)
+            release_slot(old)
             return
 
         elif isinstance(n, slice):
@@ -1558,19 +1603,26 @@ cdef class Gen(Gen_base):
         if i < 0 or i >= glength(self.g):
             raise IndexError("index (%s) must be between 0 and %s" % (i, glength(self.g)-1))
 
+        if typ(self.g) == t_LIST:
+            if not is_universal_constant(x.g):
+                self.fixGEN()
+            # listput stores a clone of its argument, owned by the list;
+            # a read of a list returns a copy, so x is not cached.
+            listput(self.g, x.g, i+1)
+            return
+
         self.cache(i, x)
         # Ensure self is on the heap before assigning a cloned reference
         if not is_universal_constant(x.g):
             self.fixGEN()
         xt = x.ref_target()
-        if typ(self.g) == t_LIST:
-            listput(self.g, xt, i+1)
-        else:
-            # Correct indexing for t_POLs
-            if typ(self.g) == t_POL:
-                i += 1
-            # Actually set the value
-            set_gel(self.g, i+1, xt)
+        # Correct indexing for t_POLs
+        if typ(self.g) == t_POL:
+            i += 1
+        # Actually set the value
+        old = gel(self.g, i+1)
+        set_gel(self.g, i+1, xt)
+        release_slot(old)
 
     def __len__(self):
         return glength(self.g)

@@ -1,0 +1,120 @@
+"""
+Ownership of the references stored into containers by ``Gen.__setitem__``.
+
+Each case runs in a subprocess: a Gen pointing to freed memory may crash
+the process, which then fails that case only. The PARI heap is measured
+with ``pari.getheap()`` (blocks and words), compared exactly.
+"""
+
+import subprocess
+import sys
+import textwrap
+
+PREAMBLE = '''
+import gc
+import cypari2
+pari = cypari2.Pari()
+
+def heap():
+    gc.collect()
+    return [int(a) for a in pari.getheap()]
+'''
+
+
+def run(code):
+    """
+    Run ``code`` after ``PREAMBLE`` in a fresh interpreter; return its
+    output lines.
+    """
+    source = PREAMBLE + textwrap.dedent(code)
+    p = subprocess.run([sys.executable, '-c', source], capture_output=True,
+                       text=True, timeout=120)
+    assert p.returncode == 0, (p.returncode, p.stderr[-4000:])
+    return p.stdout.splitlines()
+
+
+def test_vector_read_survives_overwrite():
+    out = run('''
+        start = heap()
+        v = pari([0, 0])
+        v[0] = pari(2)**100
+        t = next(iter(v))
+        v[0] = 1
+        print(t == 2**100)
+        print(v)
+        del t, v
+        print(heap() == start)
+    ''')
+    assert out == ['True', '[1, 0]', 'True']
+
+
+def test_matrix_entry_survives_column_overwrite():
+    out = run('''
+        start = heap()
+        M = pari.matrix(2, 2)
+        c = pari('[5,6]~') * pari(10)**30
+        M[0] = c
+        del c
+        e = M[0, 0]
+        M[0] = pari('[1,2]~')
+        print(e == 5 * 10**30)
+        print(M)
+        del e, M
+        print(heap() == start)
+    ''')
+    assert out == ['True', '[1, 0; 2, 0]', 'True']
+
+
+def test_overwrite_loops():
+    # The heap is measured after the same last value in both rounds, so
+    # that the size of the value held by the slot does not depend on i.
+    out = run('''
+        v = pari.vector(3)
+        M = pari.matrix(2, 2, [1, 2, 3, 4])
+        L = pari.List([1, 2, 3])
+
+        def loop(r):
+            for i in r:
+                v[0] = pari(i)**100
+                M[0, 0] = pari(i)**100
+                L[0] = pari(i)**100
+            v[0] = M[0, 0] = L[0] = pari(7)**100
+            return heap()
+
+        h1 = loop(range(1000))
+        h2 = loop(range(1000, 2000))
+        print(h1 == h2)
+        print(v[0] == M[0, 0] == L[0] == 7**100)
+    ''')
+    assert out == ['True', 'True']
+
+
+def test_self_assignment():
+    out = run('''
+        v = pari([0])
+        v[0] = pari(2)**100
+        for i in range(100):
+            v[0] = v[0]
+        h1 = heap()
+        for i in range(100):
+            v[0] = v[0]
+        print(heap() == h1)
+        print(v[0] == 2**100)
+    ''')
+    assert out == ['True', 'True']
+
+
+def test_shared_value():
+    out = run('''
+        start = heap()
+        v = pari([0, 0])
+        w = pari([1, 2])
+        v[0] = w
+        v[1] = w
+        v[0] = 0
+        w[0] = 7
+        print(v[1])
+        del v, w
+        print(heap() == start)
+    ''')
+    assert out == ['[7, 2]', 'True']
