@@ -17,10 +17,8 @@ Memory management for Gens on the PARI stack or the heap
 cimport cython
 
 from cpython.ref cimport PyObject, _Py_REFCNT
-from cpython.exc cimport PyErr_SetString
 
-from cysignals.signals cimport (sig_on, sig_off, sig_block, sig_unblock,
-                                sig_error)
+from cysignals.signals cimport (sig_on, sig_off, sig_block, sig_unblock)
 
 from .gen cimport Gen, Gen_new
 from .paridecl cimport (avma, pari_mainstack, gnil, gcopy,
@@ -65,8 +63,15 @@ cdef void remove_from_pari_stack(Gen self) noexcept:
         print(f"Expected: {<object>stackbottom}")
         print(f"Actual:   {self}")
     if sig_on_count and not block_sigint:
-        PyErr_SetString(SystemError, "calling remove_from_pari_stack() inside sig_on()")
-        sig_error()
+        # The PARI code running inside sig_on() owns the stack below this
+        # Gen: avma must not move, and scratch data there is no leak. The
+        # space comes back at the next reset_avma() after sig_off().
+        # Jumping out with sig_error() would leave stackbottom on a freed
+        # Gen. Keep the order: self.next holds the only reference that
+        # keeps the older Gen alive until stackbottom points at it.
+        stackbottom = <PyObject*>self.next
+        self.next = None
+        return
     cdef pari_sp pos = stack_position(self)
     if pos != avma:
         if avma > pos:

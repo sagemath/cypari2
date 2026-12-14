@@ -4,6 +4,7 @@ Ownership of the references stored into containers by ``Gen.__setitem__``.
 Each case runs in a subprocess: a Gen pointing to freed memory may crash
 the process, which then fails that case only. The PARI heap is measured
 with ``pari.getheap()`` (blocks and words), compared exactly.
+The file also covers the removal of a stack ``Gen`` from the PARI stack.
 """
 
 import subprocess
@@ -221,3 +222,33 @@ def test_listput_on_list_with_stack_data():
         print(heap() == start)
     ''')
     assert out == ['List([1, 2, 3, 5])', 'True']
+
+
+def test_stack_gen_dies_inside_sig_on():
+    # No path of cypari2 frees a stack Gen inside an unblocked sig_on(),
+    # while a Cython caller can. The case raises sig_on_count by hand;
+    # it is the first field of cysigs_t (cysignals/struct_signals.h).
+    out = run('''
+        import ctypes
+        import cysignals.signals
+        get = ctypes.pythonapi.PyCapsule_GetPointer
+        get.restype = ctypes.c_void_p
+        get.argtypes = [ctypes.py_object, ctypes.c_char_p]
+        capsule = cysignals.signals.__pyx_capi__["cysigs"]
+        count = ctypes.c_int.from_address(get(capsule, b"cysigs_t"))
+
+        keep = pari(7)**50
+        before = pari.getstack()
+        x = pari(3)**100
+        count.value += 1
+        try:
+            del x
+        finally:
+            count.value -= 1
+        print(pari.getstack() > before)
+        y = pari(5)**10
+        del y
+        print(pari.getstack() == before)
+        print(keep == pari(7)**50)
+    ''')
+    assert out == ['True', 'True', 'True']
