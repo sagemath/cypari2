@@ -118,3 +118,38 @@ def test_shared_value():
         print(heap() == start)
     ''')
     assert out == ['[7, 2]', 'True']
+
+
+def test_matrix_entry_after_write_through_column():
+    out = run('''
+        M = pari.matrix(2, 2, [1, 2, 3, 4])
+        M[0, 0] = 7
+        M[0][0] = 8
+        print(M[0, 0])
+        print(M)
+    ''')
+    assert out == ['8', '[8, 2; 3, 4]']
+
+
+def test_vector_entry_after_write_through_iterated_entry():
+    out = run('''
+        v = pari([[1, 2], [3, 4]])
+        v[0][0]
+        r = list(v)[0]
+        r[0] = 9
+        print(v[0][0])
+        print(v)
+    ''')
+    assert out == ['9', '[[9, 2], [3, 4]]']
+
+
+def test_matrix_entry_after_write_through_column_read():
+    out = run('''
+        M = pari.matrix(2, 2, [1, 2, 3, 4])
+        M[0, 0]
+        c = M[0]
+        c[0] = 5
+        print(M[0, 0])
+        print(M)
+    ''')
+    assert out == ['5', '[5, 2; 3, 4]']

@@ -1309,7 +1309,6 @@ cdef class Pari(Pari_auto):
                     sig_check()
                     x = objtogen(entries[k])
                     set_gcoeff(A.g, i+1, j+1, x.ref_target())
-                    A.cache((i, j), x)
                     k += 1
         return A
 

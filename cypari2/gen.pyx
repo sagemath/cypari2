@@ -1378,19 +1378,11 @@ cdef class Gen(Gen_base):
             if j < 0 or j >= glength(self.g):
                 raise IndexError("column index out of range")
 
-            ind = (i, j)
-
-            if self.itemcache is not None and ind in self.itemcache:
-                return self.itemcache[ind]
-            else:
-                # Create a new Gen as child of self
-                # and store it in itemcache. The column may be a clone
-                # stored by M[j] = col, then the entry lies in that block.
-                col = gel(self.fixGEN(), j+1)
-                val = Gen_new_ref(gel(col, i+1),
-                                  col if isclone(col) else self.address)
-                self.cache(ind, val)
-                return val
+            # The column may be a clone stored by M[j] = col; then the
+            # entry lies in that block, which the new Gen owns.
+            col = gel(self.fixGEN(), j+1)
+            return Gen_new_ref(gel(col, i+1),
+                               col if isclone(col) else self.address)
 
         elif isinstance(n, slice):
             l = glength(self.g)
@@ -1434,19 +1426,6 @@ cdef class Gen(Gen_base):
         elif i < 0 or i >= glength(self.g):
             raise IndexError("index out of range")
 
-        elif pari_type == t_VEC or pari_type == t_MAT:
-            # t_VEC    : row vector        [ code ] [  x_1  ] ... [  x_k  ]
-            # t_MAT    : matrix            [ code ] [ col_1 ] ... [ col_k ]
-            ind = i
-            if self.itemcache is not None and ind in self.itemcache:
-                return self.itemcache[ind]
-            else:
-                # Create a new Gen as child of self
-                # and store it in itemcache
-                val = self.new_ref(gel(self.fixGEN(), i+1))
-                self.cache(ind, val)
-                return val
-
         elif pari_type == t_VECSMALL:
             # t_VECSMALL: vec. small ints  [ code ] [ x_1 ] ... [ x_k ]
             return self.g[i+1]
@@ -1459,7 +1438,10 @@ cdef class Gen(Gen_base):
             return self.component(i+1)
 
         else:
-            # generic code for other types
+            # t_VEC    : row vector        [ code ] [  x_1  ] ... [  x_k  ]
+            # t_MAT    : matrix            [ code ] [ col_1 ] ... [ col_k ]
+            # and the other types with components; the entry is a new
+            # Gen pointing into the block of self
             return self.new_ref(gel(self.fixGEN(), i+1))
 
     def __setitem__(self, n, y):
@@ -1574,7 +1556,6 @@ cdef class Gen(Gen_base):
             if j < 0 or j >= glength(self.g):
                 raise IndexError("column j(=%s) must be between 0 and %s" % (j, self.ncols()-1))
 
-            self.cache((i, j), x)
             # Ensure self is on the heap before assigning a cloned reference
             if not is_universal_constant(x.g):
                 self.fixGEN()
@@ -1607,11 +1588,10 @@ cdef class Gen(Gen_base):
             if not is_universal_constant(x.g):
                 self.fixGEN()
             # listput stores a clone of its argument, owned by the list;
-            # a read of a list returns a copy, so x is not cached.
+            # a read of a list returns a copy.
             listput(self.g, x.g, i+1)
             return
 
-        self.cache(i, x)
         # Ensure self is on the heap before assigning a cloned reference
         if not is_universal_constant(x.g):
             self.fixGEN()
@@ -4685,13 +4665,12 @@ cdef class Gen(Gen_base):
 
 cdef int Gen_clear(self) except -1:
     """
-    Implementation of tp_clear() for Gen. We need to override Cython's
-    default since we do not want self.next to be cleared: it is crucial
-    that the next Gen stays alive until remove_from_pari_stack(self) is
-    called by __dealloc__.
+    Implementation of tp_clear() for Gen. It replaces Cython's default,
+    which would clear self.next: the next Gen must stay alive until
+    remove_from_pari_stack(self) is called by __dealloc__. Nothing else
+    needs clearing.
     """
-    # Only itemcache needs to be cleared
-    (<Gen>self).itemcache = None
+    return 0
 
 
 (<PyTypeObject*>Gen).tp_clear = Gen_clear

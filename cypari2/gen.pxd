@@ -37,18 +37,6 @@ cdef class Gen(Gen_base):
     # In the clone and constant cases, this is None.
     cdef Gen next
 
-    # A cache for __getitem__. Initially, this is None but it will be
-    # turned into a dict when needed.
-    cdef dict itemcache
-
-    cdef inline int cache(self, key, value) except -1:
-        """
-        Add ``(key, value)`` to ``self.itemcache``.
-        """
-        if self.itemcache is None:
-            self.itemcache = {}
-        self.itemcache[key] = value
-
     cdef Gen new_ref(self, GEN g)
 
     cdef GEN fixGEN(self) except NULL
