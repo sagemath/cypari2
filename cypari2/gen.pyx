@@ -174,6 +174,18 @@ cdef inline void release_slot(GEN old) noexcept:
         gunclone_deep(old)
 
 
+cdef object Gen_slice(Gen self, inds):
+    """
+    Return the vector of the entries of ``self`` at the indices ``inds``.
+
+    This holds the generator expression outside of ``Gen.__getitem__``:
+    Cython allocates the closure scope of a generator expression at the
+    entry of the enclosing function, so a generator inside ``__getitem__``
+    would cost an allocation for every read of an entry.
+    """
+    return objtogen(self[i] for i in inds)
+
+
 @cython.trashcan(True)
 cdef class Gen(Gen_base):
     """
@@ -453,7 +465,11 @@ cdef class Gen(Gen_base):
 
         # Now iterate over the vector v
         x = v.fixGEN()
-        return (v.new_ref(gel(x, i)) for i in range(1, lg(x)))
+        # After fixGEN(), v is a clone or a constant, never on the stack
+        # and without a next link, so the checks of new_ref() cannot
+        # fail; Gen_new_ref() skips them, in particular the read of the
+        # thread-local stack bounds.
+        return (Gen_new_ref(gel(x, i), v.address) for i in range(1, lg(x)))
 
     def list(self):
         """
@@ -1364,6 +1380,7 @@ cdef class Gen(Gen_base):
         cdef object ind
         cdef int pari_type
         cdef GEN col
+        cdef GEN x
 
         pari_type = typ(self.g)
 
@@ -1400,7 +1417,7 @@ cdef class Gen(Gen_base):
                 if step==-1:
                     return self.vecextract('"'+str(start+1)+".."+str(stop+2)+'"')
             # slow call
-            return objtogen(self[i] for i in inds)
+            return Gen_slice(self, inds)
 
         # Index is not a tuple or slice, convert to integer
         i = n
@@ -1442,7 +1459,13 @@ cdef class Gen(Gen_base):
             # t_MAT    : matrix            [ code ] [ col_1 ] ... [ col_k ]
             # and the other types with components; the entry is a new
             # Gen pointing into the block of self
-            return self.new_ref(gel(self.fixGEN(), i+1))
+            # After fixGEN(), self is a clone or a constant, never on the
+            # stack and without a next link, so the checks of new_ref()
+            # cannot fail. fixGEN() may move self to the heap and change
+            # self.address, hence the separate statement: C does not fix
+            # the order of evaluation of arguments.
+            x = self.fixGEN()
+            return Gen_new_ref(gel(x, i+1), self.address)
 
     def __setitem__(self, n, y):
         r"""
