@@ -93,6 +93,7 @@ cdef extern from *:     # PARI headers already included by types.pxd
     int     (*cb_pari_err_handle)(GEN) except 0
     int     (*cb_pari_handle_exception)(long) except 0
     void    (*cb_pari_err_recover)(long)
+    void    (*cb_pari_pre_recover)(long)
 
     # kernel/gmp/int.h
 

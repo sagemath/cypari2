@@ -1,5 +1,5 @@
 """
-State of the GP evaluator after an interrupt.
+State of the GP evaluator after an interrupt or an error.
 
 An interrupt jumps back to the ``sig_on()`` of the PARI call, abandoning
 the GP frames above it. These tests check that the evaluator is unwound
@@ -8,6 +8,10 @@ function's closure are released (heap compared exactly with
 ``pari.getheap()``), an interrupt of a nested evaluation inside a Python
 callback leaves the enclosing one intact, and an interrupt inside
 ``iferr`` leaves no handler pointing at an abandoned C frame.
+
+An uncaught PARI error, or an exception raised by a Python callback,
+abandons the GP frames in the same way; the tests check that it leaves no
+block on the PARI heap either.
 
 Each case runs in a subprocess: an evaluator left inconsistent may crash
 the process, which then fails that case only.
@@ -160,5 +164,94 @@ def test_interrupt_after_error():
             one_round()
         h2 = heap()
         print(h1 == h2, h1 == h0, pari("my(a=1, b=2); a + b") == 3)
+    ''')
+    assert out == ['True True True']
+
+
+def test_error_in_user_function():
+    # err_recover runs evalstate_reset(), which drops the trace without
+    # releasing the lock a running user function holds on its closure:
+    # the closure block would outlive kill(f).
+    out = run('''
+        h0 = heap()
+        pari('f() = my(s = 0); for(k = 1, 10, s += k^2; if(k == 5, error("e"))); s')
+        def calls():
+            for i in range(N):
+                try:
+                    pari("f()")
+                except cypari2.PariError:
+                    pass
+                else:
+                    raise AssertionError("no PariError")
+        calls()
+        h1 = heap()
+        calls()
+        h2 = heap()
+        pari("kill(f)")
+        print(h1 == h2, heap() == h0, pari("my(a=1, b=2); a + b") == 3)
+    ''')
+    assert out == ['True True True']
+
+
+def test_callback_exception():
+    # F(G) passes its arguments as a vector on the PARI heap; evaluating
+    # g(i) locks, on the trace, the block holding the closure g, which is
+    # that vector. When the callback raises, err_recover runs
+    # evalstate_reset(), which drops the trace lock: the vector would stay
+    # on the heap after its Gen dies, one block per call.
+    out = run('''
+        def g_pari(i):
+            return pari("1/0")
+        def g_python(i):
+            raise ValueError
+        pari("F(g) = my(t = 0); for(i = 1, 3, t = t + g(i)); t")
+        F = pari("F")
+        same = []
+        for g, exc in [(g_pari, (cypari2.PariError, RuntimeError)),
+                       (g_python, ValueError)]:
+            G = pari(g)
+            def calls():
+                for i in range(N):
+                    try:
+                        F(G)
+                    except exc:
+                        pass
+                    else:
+                        raise AssertionError("no exception")
+            calls()
+            h1 = heap()
+            calls()
+            same.append(h1 == heap())
+        print(same[0], same[1], pari("my(a=1, b=2); a + b") == 3)
+    ''')
+    assert out == ['True True True']
+
+
+def test_error_in_function_called_by_callback():
+    # A user function fails inside a Python callback called by another user
+    # function: evalstate_reset() would drop the trace locks on both f and
+    # the argument vector of F(G) that holds the callback closure.
+    out = run('''
+        h0 = heap()
+        pari('f() = my(s = 0); for(k = 1, 10, s += k^2; if(k == 5, error("e"))); s')
+        def g(i):
+            return pari("f()")
+        G = pari(g)
+        pari("F(g) = my(t = 0); for(i = 1, 3, t = t + g(i)); t")
+        def calls():
+            for i in range(N):
+                try:
+                    pari("F")(G)
+                except (cypari2.PariError, RuntimeError):
+                    pass
+                else:
+                    raise AssertionError("no exception")
+        calls()
+        h1 = heap()
+        calls()
+        h2 = heap()
+        del G
+        pari("kill(F); kill(f)")
+        print(h1 == h2, heap() == h0, pari("my(a=1, b=2); a + b") == 3)
     ''')
     assert out == ['True True True']

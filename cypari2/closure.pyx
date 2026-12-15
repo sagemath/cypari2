@@ -87,8 +87,9 @@ cdef void recover_evaluator() noexcept:
     the target is the idle state, so that every lexical clone, ``local()``
     value, lock and trace lock of the abandoned frames is released.
 
-    After a PARI error, ``err_recover`` has already run
-    ``evalstate_reset()``, so the current trace depth is below the
+    After a PARI error, ``err_recover`` has already unwound the evaluator
+    to the idle state (``pre_recover_evaluator()``, then
+    ``evalstate_reset()``), so the current trace depth is below the
     target's (inside a callback the closure calling ``call_python`` is on
     the trace). Restoring would then set ``sp``, ``rp`` and the trace
     count back to stale values: nothing is restored.
@@ -130,6 +131,47 @@ cdef void recover_evaluator() noexcept:
     state.avma = avma
     evalstate_restore(&state)
     parsestate_restore(target_parse)
+
+
+cdef void pre_recover_evaluator(long numerr) noexcept:
+    """
+    Unwind the GP evaluator to its idle state at the start of PARI's
+    ``err_recover``, installed as ``cb_pari_pre_recover``.
+
+    ``err_recover`` then runs ``evalstate_reset()``, which sets the trace
+    count to zero without ``restore_trace()``: the lock that each running
+    user function holds on its closure would be lost, and the closure
+    block would outlive a later ``kill()``. ``evalstate_restore()`` run
+    first releases those trace locks, the lexical clones and the other
+    locks, and leaves ``evalstate_reset()`` an idle evaluator.
+
+    The target is the idle state even inside a Python callback: a PARI
+    error aborts every enclosing evaluation (``note_callback_pari_error()``),
+    which ``evalstate_reset()`` would discard anyway, without the unlocks.
+    ``parsestate_restore()`` is not needed: ``evalstate_reset()`` runs
+    ``parsestate_reset()``.
+
+    The ``avma`` field of the target is replaced by the current ``avma``,
+    so that ``evalstate_restore()`` does not move it while the error
+    object may still lie on the PARI stack; ``evalstate_reset()`` resets
+    it afterwards.
+
+    ``pari_err`` does not block SIGINT: PARI's SIGINT block is held during
+    the restore, so that a signal arriving meanwhile is only recorded.
+    The Python exception of the error is already set when this runs: no
+    Python API is called.
+    """
+    global PARI_SIGINT_block
+    cdef pari_evalstate state
+    cdef int block
+    if not toplevel_saved:
+        return
+    block = PARI_SIGINT_block
+    PARI_SIGINT_block = 1
+    state = toplevel_eval
+    state.avma = avma
+    evalstate_restore(&state)
+    PARI_SIGINT_block = block
 
 
 cdef inline GEN call_python_func_impl(GEN* args, object py_func) except NULL:
@@ -314,6 +356,8 @@ cdef int _pari_init_closure() except -1:
     evalstate_save(&toplevel_eval)
     parsestate_save(&toplevel_parse)
     toplevel_saved = True
+    global cb_pari_pre_recover
+    cb_pari_pre_recover = pre_recover_evaluator
 
 
 cpdef Gen objtoclosure(f):
