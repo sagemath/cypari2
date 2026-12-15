@@ -57,7 +57,7 @@ AUTHORS:
 
 cimport cython
 
-from cpython.object cimport (Py_EQ, Py_NE, Py_LE, Py_GE, Py_LT, PyTypeObject)
+from cpython.object cimport Py_EQ, Py_NE, Py_LE, Py_GE, Py_LT
 from cpython.number cimport PyNumber_Index
 
 from cysignals.memory cimport sig_free, check_malloc
@@ -70,7 +70,7 @@ from .convert cimport PyObject_AsGEN, gen_to_integer
 from .pari_instance cimport DEFAULT_BITPREC, get_var
 from .stack cimport (new_gen, new_gens2, new_gen_noclear,
                      clone_gen, clear_stack, reset_avma,
-                     remove_from_pari_stack, move_gens_to_heap)
+                     remove_from_pari_stack, move_gen_to_heap)
 from .closure cimport objtoclosure
 
 from .paridecl cimport *
@@ -187,7 +187,6 @@ cdef object Gen_slice(Gen self, inds):
     return objtogen(self[i] for i in inds)
 
 
-@cython.trashcan(True)
 cdef class Gen(Gen_base):
     """
     Wrapper for a PARI ``GEN`` with memory management.
@@ -202,7 +201,7 @@ cdef class Gen(Gen_base):
         raise RuntimeError("PARI objects cannot be instantiated directly; use pari(x) to convert x to PARI")
 
     def __dealloc__(self):
-        if self.next is not None:
+        if self.stack_slot != 0:
             # stack
             remove_from_pari_stack(self)
         elif self.address is not NULL:
@@ -244,7 +243,7 @@ cdef class Gen(Gen_base):
         >>> pari("[[1, 2], 3]")[0][1]  # indirect doctest
         2
         """
-        if self.next is not None:
+        if self.stack_slot != 0:
             raise TypeError("cannot create reference to PARI stack (call fixGEN() first)")
         if is_on_stack(g):
             raise ValueError("new_ref() called with GEN which does not belong to parent")
@@ -255,9 +254,12 @@ cdef class Gen(Gen_base):
         """
         Return the PARI ``GEN`` corresponding to ``self`` which is
         guaranteed not to change.
+
+        A ``Gen`` on the PARI stack is moved to the heap; the other
+        stack Gens stay where they are.
         """
-        if self.next is not None:
-            move_gens_to_heap(self.sp())
+        if self.stack_slot != 0:
+            move_gen_to_heap(self)
         return self.g
 
     cdef GEN ref_target(self) except NULL:
@@ -466,10 +468,9 @@ cdef class Gen(Gen_base):
 
         # Now iterate over the vector v
         x = v.fixGEN()
-        # After fixGEN(), v is a clone or a constant, never on the stack
-        # and without a next link, so the checks of new_ref() cannot
-        # fail; Gen_new_ref() skips them, in particular the read of the
-        # thread-local stack bounds.
+        # After fixGEN(), v is a clone or a constant, never on the stack,
+        # so the checks of new_ref() cannot fail; Gen_new_ref() skips
+        # them, in particular the read of the thread-local stack bounds.
         return (Gen_new_ref(gel(x, i), v.address) for i in range(1, lg(x)))
 
     def list(self):
@@ -1461,10 +1462,10 @@ cdef class Gen(Gen_base):
             # and the other types with components; the entry is a new
             # Gen pointing into the block of self
             # After fixGEN(), self is a clone or a constant, never on the
-            # stack and without a next link, so the checks of new_ref()
-            # cannot fail. fixGEN() may move self to the heap and change
-            # self.address, hence the separate statement: C does not fix
-            # the order of evaluation of arguments.
+            # stack, so the checks of new_ref() cannot fail. fixGEN() may
+            # move self to the heap and change self.address, hence the
+            # separate statement: C does not fix the order of evaluation
+            # of arguments.
             x = self.fixGEN()
             return Gen_new_ref(gel(x, i+1), self.address)
 
@@ -4694,19 +4695,6 @@ cdef class Gen(Gen_base):
         NotImplementedError: the method allocatemem() should not be used; use pari.allocatemem() instead
         """
         raise NotImplementedError("the method allocatemem() should not be used; use pari.allocatemem() instead")
-
-
-cdef int Gen_clear(self) except -1:
-    """
-    Implementation of tp_clear() for Gen. It replaces Cython's default,
-    which would clear self.next: the next Gen must stay alive until
-    remove_from_pari_stack(self) is called by __dealloc__. Nothing else
-    needs clearing.
-    """
-    return 0
-
-
-(<PyTypeObject*>Gen).tp_clear = Gen_clear
 
 
 @cython.boundscheck(False)

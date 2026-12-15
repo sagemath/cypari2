@@ -247,8 +247,8 @@ Reset default precision for the following tests:
 
 >>> pari.set_real_precision_bits(53)
 
-Test the trashcan mechanism (without the trashcan, this would cause
-a stack overflow):
+Freeing many Gens of the PARI stack at once does not recurse (a chain
+of references from each Gen to the next one would overflow the C stack):
 
 >>> pari.allocatemem(2**27, silent=True)
 >>> L = [pari(i) for i in range(2**20)]

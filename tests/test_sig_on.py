@@ -107,24 +107,32 @@ def test_output_hooks_blocked():
     assert out == ['{(1, True)}']
 
 
-def test_collection_in_output_hook():
-    # A collection run by an output hook releases garbage stack Gens while
-    # PARI code below them still runs: they must be unlinked without
-    # moving avma, and the space comes back once the younger Gens die.
+def test_bottom_death_in_output_hook():
+    # The youngest stack Gen sits in a garbage cycle, collected by an
+    # output hook, which runs under sig_block() inside the sig_on() of the
+    # GP evaluation. The GP loop has allocated below that Gen and still
+    # runs: resetting avma to the Gen's position would free its live data
+    # (and warn about leaked bytes), so the Gen must leave the stack
+    # without moving avma.
     out = run('''
+        import weakref
         gc.disable()
         keep = pari(7)**50
         s0 = int(pari.getstack())
-        for i in range(200):
-            L = [pari(i)**10]
-            L.append(L)
-            del L
-        young = pari(3)**100
-        collections = 0
+        class Sentinel:
+            pass
+        L = [pari(3)**100, Sentinel()]
+        L.append(L)
+        alive = weakref.ref(L[1])
+        del L
+        seen = []
+        written = []
         class Out:
             def write(self, s):
-                global collections
-                collections += gc.collect()
+                n = gc.collect()
+                if n and alive() is None and not seen:
+                    seen.append((sig_on_count.value, block_sigint.value))
+                written.append(s)
                 return len(s)
             def flush(self):
                 pass
@@ -134,13 +142,32 @@ def test_collection_in_output_hook():
             sys.stdout = Out()
             pari('for(i=1, 5, print(i))')
             sys.stdout = real
-            ok = keep == pari(7)**50 and young == pari(3)**100
-            del young
-            gc.collect()
-        assert not caught, [str(w.message) for w in caught]
-        print(collections > 0, ok, int(pari.getstack()) == s0)
+        ok = keep == pari(7)**50
+        gc.collect()
+        print(seen, not caught, ''.join(written) == '1\\n2\\n3\\n4\\n5\\n',
+              ok, int(pari.getstack()) == s0)
     ''')
-    assert out == ['True True True']
+    assert out == ['[(1, 1)] True True True True'], out
+
+
+def test_heap_move_in_enclosing_sig_on():
+    # default(parisize) called from GP moves every stack Gen to the heap
+    # inside the sig_on() of the GP evaluation, whose code owns the stack
+    # below them: the Gens must leave the stack without an avma reset and
+    # without a warning.
+    out = run('''
+        keep = [pari(i)**20 for i in range(1, 50)]
+        values = [int(v) for v in keep]
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            before = int(pari.stacksize())
+            pari('default(parisize, 2 * default(parisize))')
+        ok = [int(v) for v in keep] == values
+        gc.collect()
+        print(not caught, ok, int(pari.stacksize()) > before,
+              int(pari.getstack()) == 0)
+    ''')
+    assert out == ['True True True True'], out
 
 
 def test_integer_argument_conversion():
@@ -178,9 +205,10 @@ def test_block_reset_after_error():
 
 
 def test_garbage_cycle_of_stack_gens():
-    # The cyclic GC releases stack Gens out of order: the older ones are
-    # unlinked while a younger Gen keeps avma down, and the stack returns
-    # to its start once that one dies.
+    # The cyclic GC releases stack Gens out of order: the older ones leave
+    # the stack while a younger Gen keeps avma down, and their space has
+    # come back once that one dies. The stack may end below its start,
+    # which counts the dead temporary of the creation of ``keep``.
     out = run('''
         gc.disable()
         keep = pari(7)**50
@@ -194,7 +222,8 @@ def test_garbage_cycle_of_stack_gens():
         ok = keep == pari(7)**50 and young == pari(3)**100
         del young
         gc.collect()
-        print(ok, int(pari.getstack()) == s0)
+        ok = ok and keep == pari(7)**50
+        print(ok, int(pari.getstack()) <= s0)
     ''')
     assert out == ['True True']
 
