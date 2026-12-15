@@ -58,6 +58,7 @@ AUTHORS:
 cimport cython
 
 from cpython.object cimport (Py_EQ, Py_NE, Py_LE, Py_GE, Py_LT, PyTypeObject)
+from cpython.number cimport PyNumber_Index
 
 from cysignals.memory cimport sig_free, check_malloc
 from cysignals.signals cimport sig_check, sig_on, sig_off, sig_block, sig_unblock
@@ -2521,8 +2522,8 @@ cdef class Gen(Gen_base):
         """
         if precision < 0:
             precision = precdl  # Global PARI series precision
-        sig_on()
         cdef long vn = get_var(v)
+        sig_on()
         if typ(f.g) == t_VEC:
             # The precision flag is ignored for vectors, so we first
             # convert the vector to a polynomial.
@@ -2943,8 +2944,11 @@ cdef class Gen(Gen_base):
         >>> [pari(n).bernfrac() for n in range(10)]
         [1, -1/2, 1/6, 0, -1/30, 0, 1/42, 0, -1/30, 0]
         """
+        # Through __index__, which refuses a non-integer: the implicit
+        # conversion to a C long goes through __int__, which truncates.
+        cdef long n = PyNumber_Index(self)
         sig_on()
-        return new_gen(bernfrac(self))
+        return new_gen(bernfrac(n))
 
     def bernreal(self, unsigned long precision=DEFAULT_BITPREC):
         r"""
@@ -2960,8 +2964,9 @@ cdef class Gen(Gen_base):
         >>> pari(18).bernreal()
         54.9711779448622
         """
+        cdef long n = PyNumber_Index(self)
         sig_on()
-        return new_gen(bernreal(self, prec_bits_to_pari(precision)))
+        return new_gen(bernreal(n, prec_bits_to_pari(precision)))
 
     def besselk(nu, x, unsigned long precision=DEFAULT_BITPREC):
         """
@@ -3166,8 +3171,9 @@ cdef class Gen(Gen_base):
         >>> [pari(n).fibonacci() for n in range(10)]
         [0, 1, 1, 2, 3, 5, 8, 13, 21, 34]
         """
+        cdef long n = PyNumber_Index(self)
         sig_on()
-        return new_gen(fibo(self))
+        return new_gen(fibo(n))
 
     def issquare(x, find_root=False):
         """
@@ -3700,8 +3706,9 @@ cdef class Gen(Gen_base):
 
         .. _galoissubfields: https://pari.math.u-bordeaux.fr/dochtml/html.stable/Functions_related_to_general_number_fields.html#galoissubfields
         """
+        cdef long vn = get_var(v)
         sig_on()
-        return new_gen(galoissubfields(self.g, flag, get_var(v)))
+        return new_gen(galoissubfields(self.g, flag, vn))
 
     def nfeltval(self, x, p):
         """
@@ -4246,7 +4253,7 @@ cdef class Gen(Gen_base):
         sig_on()
         # if this matrix has no columns
         # then it has no rows.
-        if self.ncols() == 0:
+        if glength(self.g) == 0:
             sig_off()
             return 0
         n = glength(gel(self.g, 1))
@@ -4633,6 +4640,8 @@ cdef class Gen(Gen_base):
         """
         cdef Gen t0 = objtogen(z)
         cdef GEN g0 = t0.g
+        # The check runs PARI computations of its own and may raise.
+        cdef bint fix_flag1 = flag == 1 and have_ellwp_flag1_bug()
 
         sig_on()
         # Polynomial or rational function as input:
@@ -4643,7 +4652,7 @@ cdef class Gen(Gen_base):
             g0 = rfrac_to_ser(g0, n+4)
 
         cdef GEN r = ellwp0(self.g, g0, flag, prec_bits_to_pari(precision))
-        if flag == 1 and have_ellwp_flag1_bug():
+        if fix_flag1:
             # Work around ellwp() bug: double the second element
             set_gel(r, 2, gmulgs(gel(r, 2), 2))
         return new_gen(r)

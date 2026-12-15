@@ -18,7 +18,7 @@ cimport cython
 
 from cpython.ref cimport PyObject, _Py_REFCNT
 
-from cysignals.signals cimport (sig_on, sig_off, sig_block, sig_unblock)
+from cysignals.signals cimport sig_on, sig_off
 
 from .gen cimport Gen, Gen_new
 from .paridecl cimport (avma, pari_mainstack, gnil, gcopy,
@@ -31,7 +31,6 @@ from warnings import warn
 
 cdef extern from *:
     int sig_on_count "cysigs.sig_on_count"
-    int block_sigint "cysigs.block_sigint"
 
 
 # Singleton object to denote the top of the PARI stack
@@ -62,10 +61,13 @@ cdef void remove_from_pari_stack(Gen self) noexcept:
         print("ERROR: removing wrong instance of Gen")
         print(f"Expected: {<object>stackbottom}")
         print(f"Actual:   {self}")
-    if sig_on_count and not block_sigint:
+    if sig_on_count:
         # The PARI code running inside sig_on() owns the stack below this
         # Gen: avma must not move, and scratch data there is no leak. The
         # space comes back at the next reset_avma() after sig_off().
+        # Blocked counts too: a collection run by Python code under
+        # sig_block() (an output hook) may release a stack Gen while the
+        # PARI code below it is still running.
         # Jumping out with sig_error() would leave stackbottom on a freed
         # Gen. Keep the order: self.next holds the only reference that
         # keeps the older Gen alive until stackbottom points at it.
@@ -133,10 +135,10 @@ cdef inline int _move_stack_bottom_to_heap() except -1:
     cdef Gen current = <Gen>stackbottom
     sig_on()
     current.g = gclone(current.g)
-    sig_block()
-    remove_from_pari_stack(current)
-    sig_unblock()
     sig_off()
+    # Removed after sig_off(), so that it resets avma unless an enclosing
+    # sig_on() owns the stack below.
+    remove_from_pari_stack(current)
     # Removal needs the old stack address.  The updated .g remains usable
     # throughout the move; replace .address only after unlinking the wrapper.
     current.address = current.g

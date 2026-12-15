@@ -292,7 +292,8 @@ import sys
 from libc.stdio cimport *
 cimport cython
 
-from cysignals.signals cimport sig_check, sig_on, sig_off, sig_error
+from cysignals.signals cimport (sig_check, sig_on, sig_off, sig_error,
+                                sig_block, sig_unblock)
 
 from .types cimport prec_bits_to_pari
 from .string_utils cimport to_string, to_bytes
@@ -448,31 +449,47 @@ def prec_words_to_dec(long prec_in_words):
 
 # Callbacks from PARI to print stuff using sys.stdout.write() instead
 # of C library functions like puts().
+#
+# These run Python code inside the sig_on() of any PARI call that prints,
+# so their bodies run under sig_block(): an interrupt received there is
+# raised by the sig_unblock(), after the Python code.
 cdef PariOUT python_pariOut
 
 cdef void python_putchar(char c) noexcept:
     cdef char s[2]
     s[0] = c
     s[1] = 0
+    sig_block()
     try:
-        # avoid string conversion if possible
-        sys.stdout.buffer.write(s)
-    except AttributeError:
-        sys.stdout.write(to_string(s))
-    # Let PARI think the last character was a newline,
-    # so it doesn't print one when an error occurs.
-    pari_set_last_newline(1)
+        try:
+            # avoid string conversion if possible
+            sys.stdout.buffer.write(s)
+        except AttributeError:
+            sys.stdout.write(to_string(s))
+        # Let PARI think the last character was a newline,
+        # so it doesn't print one when an error occurs.
+        pari_set_last_newline(1)
+    finally:
+        sig_unblock()
 
 cdef void python_puts(const char* s) noexcept:
+    sig_block()
     try:
-        # avoid string conversion if possible
-        sys.stdout.buffer.write(s)
-    except AttributeError:
-        sys.stdout.write(to_string(s))
-    pari_set_last_newline(1)
+        try:
+            # avoid string conversion if possible
+            sys.stdout.buffer.write(s)
+        except AttributeError:
+            sys.stdout.write(to_string(s))
+        pari_set_last_newline(1)
+    finally:
+        sig_unblock()
 
 cdef void python_flush() noexcept:
-    sys.stdout.flush()
+    sig_block()
+    try:
+        sys.stdout.flush()
+    finally:
+        sig_unblock()
 
 include 'auto_instance.pxi'
 
@@ -1162,8 +1179,9 @@ cdef class Pari(Pari_auto):
         >>> pari.polchebyshev(0)
         1
         """
+        cdef long vn = get_var(v)
         sig_on()
-        return new_gen(polchebyshev1(n, get_var(v)))
+        return new_gen(polchebyshev1(n, vn))
 
     def factorial_int(self, long n):
         """
@@ -1208,8 +1226,9 @@ cdef class Pari(Pari_auto):
             []
         """
         cdef Gen plist
+        cdef long vn = get_var(v)
         sig_on()
-        plist = new_gen(polsubcyclo(n, d, get_var(v)))
+        plist = new_gen(polsubcyclo(n, d, vn))
         if typ(plist.g) != t_VEC:
             return self.vector(1, [plist])
         else:

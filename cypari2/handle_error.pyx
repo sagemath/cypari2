@@ -23,7 +23,7 @@ AUTHORS:
 
 from cpython cimport PyErr_Occurred
 
-from cysignals.signals cimport sig_block, sig_unblock, sig_error
+from cysignals.signals cimport sig_block, sig_error
 
 from .paridecl cimport *
 from .paripriv cimport *
@@ -187,6 +187,15 @@ cdef int _pari_err_handle(GEN E) except 0:
         [2, 0; 0, 2]
         [2, 0; 0, 2]
     """
+    # This allocates Python objects and a PARI clone, called by pari_err()
+    # with SIGINT live, so it runs whole under sig_block(), with no
+    # sig_unblock(): pari_err() always goes on to err_recover() and the
+    # sig_error() of _pari_err_recover(), whose jump back to sig_on() resets
+    # block_sigint. A sig_unblock() here would raise a pending SIGINT and
+    # jump out of pari_err() before err_recover() unwinds the evaluator; an
+    # interrupt received in this function is dropped, the PariError wins.
+    sig_block()
+
     # PARI is unwinding a Python callback. Leave its exception and traceback
     # in place for cysignals to propagate after PARI resets the evaluator.
     if PyErr_Occurred():
@@ -202,13 +211,9 @@ cdef int _pari_err_handle(GEN E) except 0:
         pari_error_string += "You can use pari.allocatemem() to change the stack size and try again"
         pari_error_string = pari_error_string.format(pari_mainstack.size, pari_mainstack.vsize)
     else:
-        sig_block()
-        try:
-            errstr = pari_err2str(E)
-            pari_error_string = errstr.decode('ascii')
-            pari_free(errstr)
-        finally:
-            sig_unblock()
+        errstr = pari_err2str(E)
+        pari_error_string = errstr.decode('ascii')
+        pari_free(errstr)
 
     s = closure_func_err()
     if s is not NULL:
