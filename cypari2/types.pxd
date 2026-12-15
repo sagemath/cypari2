@@ -124,6 +124,7 @@ cdef extern from "pari/pari.h":
     struct forvec_t
     struct pari_evalstate:
         pari_sp avma
+        long trace
 
     struct pari_parsestate:
         pass

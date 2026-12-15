@@ -13,6 +13,11 @@ cdef extern from "pari/paripriv.h":
 
     int mt_is_thread() noexcept nogil
 
+    void evalstate_save(pari_evalstate *state)
+    void evalstate_restore(pari_evalstate *state)
+    void parsestate_save(pari_parsestate *state)
+    void parsestate_restore(pari_parsestate *state)
+
     struct pariout_t:
         char format  # e,f,g
         long fieldw  # 0 (ignored) or field width
