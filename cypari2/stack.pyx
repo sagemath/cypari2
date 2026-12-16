@@ -23,10 +23,11 @@ from libc.stdlib cimport realloc, free
 from cysignals.signals cimport sig_on, sig_off, sig_block, sig_unblock
 
 from .gen cimport Gen, Gen_new
-from .paridecl cimport (avma, pari_mainstack, gnil, gcopy,
+from .types cimport typ, lg, t_INT, t_REAL, t_STR, t_VECSMALL, t_LIST
+from .paridecl cimport (avma, pari_mainstack, gnil, gcopy, gel,
                         is_universal_constant, is_on_stack,
                         isclone, gclone, gclone_refc,
-                        gsizeword, gerepile,
+                        gerepile,
                         paristack_setsize)
 
 from warnings import warn
@@ -34,6 +35,12 @@ from warnings import warn
 
 cdef extern from *:
     int sig_on_count "cysigs.sig_on_count"
+
+cdef extern from "pari/pari.h":
+    # Index of the first component of a GEN of each type that is itself a
+    # GEN, 0 for a type without such components
+    const long lontyp[]
+    GEN list_data(GEN x)
 
 
 # The registry of the Gens on the PARI stack: one entry per Gen created
@@ -66,8 +73,37 @@ cdef StackEntry* entries = NULL
 cdef Py_ssize_t n_entries = 0
 cdef Py_ssize_t capacity = 0
 
-# Sum of the spans of the holes, and index of the oldest hole (-1 if
-# there is none).
+# A barrier is a Gen whose GEN, counted as a tree, is larger than its
+# span: it points to data outside its span, or shares data inside it.
+# A copy of it would take more than the span it gives back, and the data
+# it points to may lie in any older hole. A barrier is therefore never
+# copied, and no hole older than a live barrier is reclaimed.
+#
+# compact_stack() finds the barriers and records them here, oldest first.
+# The youngest record is that of a live Gen; an older record stays after
+# the death of its Gen, whose entry is then a hole, until the records
+# above it are released. The entries up to the youngest record are never
+# walked again: the data of a stack Gen does not change.
+#
+# ``held`` is the sum of the spans of the holes strictly between the
+# previous record (or the start of the array) and ``index``, and
+# ``held_min`` the oldest of these holes (-1 if there is none). The entry
+# of a dead barrier is counted in no ``held``.
+cdef struct Barrier:
+    Py_ssize_t index
+    size_t held
+    Py_ssize_t held_min
+
+# The array of the barrier records doubles when full, and is released
+# with the array of the entries.
+cdef Barrier* barriers = NULL
+cdef Py_ssize_t n_barriers = 0
+cdef Py_ssize_t barrier_capacity = 0
+
+# Sum of the spans of the holes younger than the youngest barrier (of all
+# the holes if there is no barrier), and index of the oldest of them (-1
+# if there is none). These are the holes that compact_stack() may
+# reclaim.
 cdef size_t dead_bytes = 0
 cdef Py_ssize_t min_dead = -1
 
@@ -115,6 +151,69 @@ cdef int grow_entries() except -1:
     return 0
 
 
+cdef bint grow_barriers() noexcept:
+    """
+    Make room for one more barrier record. Return whether there is room.
+    """
+    global barriers, barrier_capacity
+    cdef Py_ssize_t new_capacity = INITIAL_CAPACITY
+    if barrier_capacity:
+        new_capacity = 2 * barrier_capacity
+    # Blocked for the same reason as in grow_entries().
+    sig_block()
+    cdef Barrier* p = <Barrier*>realloc(
+        barriers, new_capacity * sizeof(Barrier))
+    if p is not NULL:
+        barriers = p
+        barrier_capacity = new_capacity
+    sig_unblock()
+    return p is not NULL
+
+
+cdef void hold_hole(Py_ssize_t i, size_t span) noexcept:
+    """
+    Count the new hole ``i``, older than the youngest barrier, in the
+    record of the first barrier above it.
+    """
+    # Binary search of the first record whose index is at least i: the
+    # indices increase along the array, and the last one is above i.
+    cdef Py_ssize_t lo = 0, hi = n_barriers - 1, mid
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if barriers[mid].index < i:
+            lo = mid + 1
+        else:
+            hi = mid
+    if barriers[lo].index == i:
+        # A barrier that dies below a younger one: its record is released
+        # with those above it, and its span is counted then.
+        return
+    barriers[lo].held += span
+    if barriers[lo].held_min < 0 or i < barriers[lo].held_min:
+        barriers[lo].held_min = i
+
+
+cdef void release_barriers() noexcept:
+    """
+    Drop the records of the dead barriers at the end of the array, down
+    to the youngest live one. The holes they held back, and their own
+    entries, count again as holes to reclaim.
+    """
+    global n_barriers, dead_bytes, min_dead
+    cdef Barrier* b
+    while n_barriers > 0:
+        b = &barriers[n_barriers - 1]
+        if entries[b.index].gen is not NULL:
+            break
+        dead_bytes += b.held + (entry_top(b.index) - entries[b.index].sp)
+        # Older than every hole counted so far
+        if b.held_min >= 0:
+            min_dead = b.held_min
+        else:
+            min_dead = b.index
+        n_barriers -= 1
+
+
 cdef void remove_from_pari_stack(Gen self) noexcept:
     """
     Remove ``self``, which is on the PARI stack, from the registry.
@@ -127,13 +226,22 @@ cdef void remove_from_pari_stack(Gen self) noexcept:
     cdef Py_ssize_t i = self.stack_slot - 1
     cdef pari_sp pos = clamp_position(entries[i].sp)
     self.stack_slot = 0
-    if i != n_entries - 1:
-        entries[i].gen = NULL
+    entries[i].gen = NULL
+    if n_barriers and i < barriers[n_barriers - 1].index:
+        # Not the youngest entry: the youngest barrier is alive above it.
+        hold_hole(i, entry_top(i) - entries[i].sp)
+        return
+    if n_barriers and i == barriers[n_barriers - 1].index:
+        # Counts entry i as a hole, like the branch below
+        release_barriers()
+    else:
         dead_bytes += entry_top(i) - entries[i].sp
         if min_dead < 0 or i < min_dead:
             min_dead = i
+    if i != n_entries - 1:
         return
-    n_entries -= 1
+    # The holes at the end of the array are all counted in dead_bytes:
+    # the youngest barrier left is alive, hence below them.
     while n_entries > 0 and entries[n_entries - 1].gen is NULL:
         n_entries -= 1
         dead_bytes -= entry_top(n_entries) - entries[n_entries].sp
@@ -169,8 +277,10 @@ cdef inline Gen Gen_stack_new(GEN x):
     if n_entries == capacity:
         grow_entries()
     z = Gen_new(x, <GEN>avma)
-    # The registry is read after Gen_new(): Gens released by its
-    # allocation have been popped or marked by then.
+    # The registry is read after Gen_new(), which must release no stack
+    # Gen: one released there would be popped and raise avma above x.
+    # This holds because Gen is not tracked by the cyclic collector, so
+    # that its allocation runs no collection and no Python code.
     cdef pari_sp sz = z.sp()
     cdef pari_sp sn = entry_top(n_entries)
     entries[n_entries].sp = sz
@@ -203,38 +313,114 @@ cdef void clear_stack() noexcept:
     reset_avma()
 
 
+cdef size_t capped_size(GEN x, size_t cap) noexcept:
+    """
+    Return the number of words that ``gcopy(x)`` allocates at most, as
+    ``gsizeword(x)`` counts them, or some number larger than ``cap`` if
+    that count is larger than ``cap``.
+
+    The walk stops as soon as the count exceeds ``cap``. Each object
+    counts at least one word, so at most ``cap + 1`` objects are visited,
+    whereas ``gsizeword()`` visits a shared part once per path to it. The
+    recursion is as deep as the tree of ``x``, like that of ``gcopy()``,
+    and no deeper than ``cap + 1``.
+    """
+    cdef long tx = typ(x)
+    cdef long i, lx
+    cdef size_t n
+    cdef GEN data
+    if tx == t_INT or tx == t_REAL or tx == t_STR or tx == t_VECSMALL:
+        return lg(x)
+    if tx == t_LIST:
+        n = 3
+        data = list_data(x)
+        if data is not NULL and n <= cap:
+            n += capped_size(data, cap - n)
+        return n
+    lx = lg(x)
+    n = lx
+    for i in range(lontyp[tx], lx):
+        if n > cap:
+            return n
+        n += capped_size(gel(x, i), cap - n)
+    return n
+
+
 cdef void compact_stack() noexcept:
     """
     Reclaim the holes: copy the live Gens from the oldest hole on over
     the span that they and the holes occupy.
 
     This must be called outside ``sig_on()`` and outside a Python
-    callback of the GP evaluator, with a hole of positive span and
-    ``avma`` at the position of the youngest entry. It moves the data of
-    the stack Gens: a ``GEN`` read from one of them before the call is
-    stale after it.
+    callback of the GP evaluator, with a hole of positive span to
+    reclaim (``min_dead``) and ``avma`` at the position of the youngest
+    entry. It moves the data of the stack Gens: a ``GEN`` read from one
+    of them before the call is stale after it.
 
-    It works on the PARI stack only: no ``malloc``, no PARI error (the
-    room for the copies is checked first), hence no ``sig_on()``. Outside
-    ``sig_on()`` an interrupt is only recorded, so none comes between
-    the move and the update of the Gens.
+    A live Gen whose copy would be larger than its span is a barrier: it
+    is recorded and neither it nor anything older is touched, since its
+    data may lie in any older hole. The holes younger than it are
+    reclaimed if they still make half of the stack below it. The copies
+    are thus no larger than the spans they replace, and the walk that
+    measures them visits no more objects than these spans have words.
+
+    It works on the PARI stack only: no PARI error (the room for the
+    copies is checked first), hence no ``sig_on()``, and no allocation
+    but that of a barrier record. Outside ``sig_on()`` an interrupt is
+    only recorded, so none comes between the move and the update of the
+    Gens.
     """
-    global n_entries, dead_bytes, min_dead
+    global n_entries, n_barriers, dead_bytes, min_dead
     cdef Py_ssize_t i, j
-    cdef pari_sp top = entry_top(min_dead)
+    cdef Py_ssize_t found = -1
+    cdef Py_ssize_t above_min = -1
+    cdef size_t above_dead = 0
     cdef pari_sp tetpil = avma
+    cdef pari_sp top
     cdef size_t words = 0
+    cdef size_t span, cap, n
     cdef size_t dec
     cdef PyObject* p
     cdef GEN g
 
-    # gsizeword() bounds what gcopy() allocates. Without room for the
+    # Measure the copies, youngest first, down to the oldest hole or to
+    # the youngest barrier. The cap of a Gen is its span: the walk of a
+    # Gen costs no more than its span has words, whatever its GEN shares,
+    # and the Gens older than a barrier are not walked at all.
+    for i in range(n_entries - 1, min_dead - 1, -1):
+        p = entries[i].gen
+        span = entry_top(i) - entries[i].sp
+        if p is NULL:
+            above_dead += span
+            above_min = i
+            continue
+        cap = span // sizeof(long)
+        n = capped_size((<Gen>p).g, cap)
+        if n > cap:
+            found = i
+            break
+        words += n
+
+    if found >= 0:
+        # Without a record the barrier would be walked again at the next
+        # creation: leave everything as it is.
+        if n_barriers == barrier_capacity and not grow_barriers():
+            return
+        # entries[min_dead] is a hole, hence older than the barrier.
+        barriers[n_barriers].index = found
+        barriers[n_barriers].held = dead_bytes - above_dead
+        barriers[n_barriers].held_min = min_dead
+        n_barriers += 1
+        dead_bytes = above_dead
+        min_dead = above_min
+        # The holes left to reclaim are those younger than the barrier,
+        # under the rule of new_gen_impl().
+        if not dead_bytes or 2 * dead_bytes < entry_top(min_dead) - avma:
+            return
+
+    # ``words`` bounds what gcopy() allocates. Without room for the
     # copies, leave the holes: a stack that full moves its Gens to the
     # heap.
-    for i in range(min_dead, n_entries):
-        p = entries[i].gen
-        if p is not NULL:
-            words += gsizeword((<Gen>p).g)
     if words * sizeof(long) > avma - pari_mainstack.bot:
         return
 
@@ -246,6 +432,7 @@ cdef void compact_stack() noexcept:
     #
     # The entries are rewritten in place: entries[min_dead] is a hole, so
     # the write index j stays behind the read index i.
+    top = entry_top(min_dead)
     j = min_dead
     for i in range(min_dead, n_entries):
         p = entries[i].gen
@@ -301,18 +488,22 @@ cdef int move_gens_to_heap(pari_sp lim) except -1:
     If lim == -1, move everything. Otherwise, keep moving as long as
     avma <= lim.
     """
-    global entries, capacity
+    global entries, capacity, barriers, barrier_capacity
     while avma <= lim and n_entries > 0:
         move_gen_to_heap(<Gen>entries[n_entries - 1].gen)
     if n_entries == 0 and capacity > INITIAL_CAPACITY:
         # Blocked: this may run inside the sig_on() of a GP evaluation
         # that resizes the stack, and a jump out of free() would corrupt
-        # the C heap. The array is forgotten before sig_unblock(), which
-        # jumps if an interrupt is pending.
+        # the C heap. The arrays are forgotten before sig_unblock(), which
+        # jumps if an interrupt is pending. Without entries there is no
+        # barrier record either.
         sig_block()
         free(entries)
         entries = NULL
         capacity = 0
+        free(barriers)
+        barriers = NULL
+        barrier_capacity = 0
         sig_unblock()
 
 
@@ -429,7 +620,9 @@ cdef Gen new_gen_impl(GEN x, bint reclaim):
     # Reclaim the holes once they make half of the stack from the oldest
     # one down: the bytes copied are then at most the bytes reclaimed, so
     # the copying is amortized by the allocations that made the holes,
-    # and the stack in use stays below twice the live bytes. Not inside a
+    # and the stack in use stays below twice the live bytes. The holes
+    # older than a known barrier are not counted here (dead_bytes), so
+    # they do not make this fire in vain at every creation. Not inside a
     # Python callback of the GP evaluator, whose raw values may lie below
     # the oldest hole: the copies would overwrite them.
     if (dead_bytes and not callback_stack_limit and

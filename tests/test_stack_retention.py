@@ -27,14 +27,14 @@ def stack():
 '''
 
 
-def run(code):
+def run(code, timeout=120):
     """
     Run ``code`` after ``PREAMBLE`` in a fresh interpreter; return its
-    output lines.
+    output lines. A run longer than ``timeout`` seconds fails the test.
     """
     source = PREAMBLE + textwrap.dedent(code)
     p = subprocess.run([sys.executable, '-c', source], capture_output=True,
-                       text=True, timeout=120)
+                       text=True, timeout=timeout)
     assert p.returncode == 0, (p.returncode, p.stderr[-4000:])
     return p.stdout.splitlines()
 
@@ -198,3 +198,100 @@ def test_zero_integer_compaction():
         print(on_stack, not caught, ok, end == s0)
     ''')
     assert out == ['16 True True True'], out
+
+
+def test_shared_result_bounded():
+    # A result whose two parts are the same older data, nested 30 times:
+    # 31 objects of 3 words and one integer on the stack, which a walk or
+    # a copy of the tree would visit 2^31 times. Reclaiming the bytes of
+    # dead Gens around it must neither walk that tree at a creation (the
+    # run would not end) nor copy it (the stack would not hold it).
+    out = run('''
+        s0 = stack()
+        old = pari(3)**100
+        x = pari(2)**64
+        c = pari.complex(x, x)
+        for _ in range(30):
+            c = pari.complex(c, c)
+        del old, x
+        built = stack() - s0
+        y = None
+        for i in range(1000):
+            y = pari(i % 100 + 1000)**50
+        s1 = stack()
+        for i in range(1000, 2000):
+            y = pari(i % 100 + 1000)**50
+        s2 = stack()
+        print(built, s1, s2)
+    ''', timeout=20)
+    built, s1, s2 = map(int, out[0].split())
+    assert built < 4096 and s1 == s2, (built, s1, s2)
+
+
+def test_shared_result_survives_compaction():
+    # Two live results that do not own their data: a nested one sharing
+    # its parts, and a shallow one pointing to its two live arguments.
+    # Each has dead Gens older than it, and the loop makes holes younger
+    # than both. Reclaiming a hole older than such a result, or moving the
+    # result without its data, would corrupt it.
+    out = run('''
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            h1 = pari(2)**2000
+            x = pari(7)**30
+            d = pari.complex(x, x + 1)
+            for _ in range(8):
+                d = pari.complex(d, d)
+            del h1, x
+            h2 = pari(3)**2000
+            a = pari(5)**40
+            b = pari(11)**40
+            s = pari.complex(a, b)
+            del h2
+            expected = [str(d), str(a), str(b), str(s)]
+            junk = None
+            for k in range(3000):
+                junk = pari(k)**40 + 1
+            first = [str(d), str(a), str(b), str(s)] == expected
+            del s
+            for k in range(3000):
+                junk = pari(k)**40 + 1
+            second = [str(d), str(a), str(b)] == expected[:3]
+        print(not caught, first, second, str(a) == str(5**40))
+    ''', timeout=20)
+    assert out == ['True True True True'], out
+
+
+def test_barrier_death_reclaims():
+    # A live result sharing its parts holds back the bytes of the dead
+    # Gens older than it, which may be its data. Once it is dead they are
+    # reclaimed like any others. The bound: at a creation the bytes of
+    # dead Gens are reclaimed unless they are below the live bytes, here
+    # one value, and the value rebound since then has died; with spans of
+    # at most w bytes (the value with the temporaries of its
+    # computation), that is 3 w, far below the 50 dead integers of about
+    # 380 bytes each.
+    out = run('''
+        s0 = stack()
+        olds = [pari(2)**(3000 + i) for i in range(50)]
+        x = pari(2)**64
+        c = pari.complex(x, x)
+        for _ in range(12):
+            c = pari.complex(c, c)
+        del x, olds
+        y = None
+        for i in range(1000):
+            y = pari(i % 100 + 1000)**50
+        del c
+        for i in range(1000, 2000):
+            y = pari(i % 100 + 1000)**50
+        s2 = stack()
+        del y
+        s3 = stack()
+        y = pari(1000)**50
+        w = stack() - s3
+        print(s2 - s0, w, s3 == s0)
+    ''', timeout=20)
+    used, w, empty = out[0].split()
+    assert int(used) <= 3 * int(w) and empty == 'True', out
+
