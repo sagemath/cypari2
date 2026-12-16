@@ -25,7 +25,7 @@ trap 'rm -rf "$work"' EXIT
     cd "$work"
     archive="gmp-$gmp_version.tar.xz"
     curl --fail --location --retry 3 --connect-timeout 15 --max-time 120 \
-        "https://ftpmirror.gnu.org/gmp/$archive" --output "$archive"
+        "https://mirrors.kernel.org/gnu/gmp/$archive" --output "$archive"
     printf '%s  %s\n' "$gmp_sha256" "$archive" | shasum -a 256 --check
     tar xf "$archive"
     cd "gmp-$gmp_version"
