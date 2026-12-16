@@ -73,11 +73,15 @@ cdef StackEntry* entries = NULL
 cdef Py_ssize_t n_entries = 0
 cdef Py_ssize_t capacity = 0
 
-# A barrier is a Gen whose GEN, counted as a tree, is larger than its
-# span: it points to data outside its span, or shares data inside it.
-# A copy of it would take more than the span it gives back, and the data
-# it points to may lie in any older hole. A barrier is therefore never
-# copied, and no hole older than a live barrier is reclaimed.
+# A barrier is a live Gen whose GEN, counted as a tree, was larger than
+# what the holes to reclaim could pay for when compact_stack() reached
+# it: the words of the holes, less those of the copies of the younger
+# Gens. Such a Gen shares data, with older Gens or inside itself. A copy
+# of it would take more than the holes give back, and the data it points
+# to may lie in any older hole. A barrier is therefore never copied, and
+# no hole older than a live barrier is reclaimed. It stays a barrier
+# until it dies, even if later holes could pay for its copy: the record
+# is what keeps it from being walked again at every creation.
 #
 # compact_stack() finds the barriers and records them here, oldest first.
 # The youngest record is that of a live Gen; an older record stays after
@@ -357,12 +361,33 @@ cdef void compact_stack() noexcept:
     entry. It moves the data of the stack Gens: a ``GEN`` read from one
     of them before the call is stale after it.
 
-    A live Gen whose copy would be larger than its span is a barrier: it
-    is recorded and neither it nor anything older is touched, since its
-    data may lie in any older hole. The holes younger than it are
-    reclaimed if they still make half of the stack below it. The copies
-    are thus no larger than the spans they replace, and the walk that
-    measures them visits no more objects than these spans have words.
+    The copies are measured first, youngest Gen first, against one budget
+    of words: those of the holes to reclaim (``dead_bytes``). Each walk
+    is capped at what remains of the budget, and its count is taken from
+    it. A Gen whose count exceeds what remains is a barrier: it is
+    recorded and neither it nor anything older is touched, since its data
+    may lie in any older hole. The Gens younger than it are then copied
+    only if their counts fit in the holes younger than it; otherwise
+    these holes wait.
+
+    The bytes copied are thus at most the bytes of the holes reclaimed.
+    Without a barrier, the counts fit in the budget, which is all the
+    holes. With one, the Gens copied and the holes reclaimed are those
+    younger than it, and the former are checked against the latter. A
+    count bounds what ``gcopy()`` allocates.
+
+    The walks visit at most as many objects as the budget has words,
+    plus one per Gen walked: an object visited counts at least one word,
+    a walk within its cap visits no more objects than the words it takes
+    from the budget, and the walk of the barrier, the last one, stops at
+    the first object that brings its count over what remains. A value
+    that shares its parts is therefore never walked as a tree.
+
+    Gens that share nothing, each one lying in a live span, take
+    together no more words than these spans, and under the rule of
+    ``new_gen_impl()`` the live spans from the oldest hole on are at most
+    the holes: such Gens always fit in the budget. A small Gen that
+    points to older data is copied deep, and shares nothing afterwards.
 
     It works on the PARI stack only: no PARI error (the room for the
     copies is checked first), hence no ``sig_on()``, and no allocation
@@ -378,25 +403,24 @@ cdef void compact_stack() noexcept:
     cdef pari_sp tetpil = avma
     cdef pari_sp top
     cdef size_t words = 0
-    cdef size_t span, cap, n
+    cdef size_t budget = dead_bytes // sizeof(long)
+    cdef size_t n
     cdef size_t dec
     cdef PyObject* p
     cdef GEN g
 
     # Measure the copies, youngest first, down to the oldest hole or to
-    # the youngest barrier. The cap of a Gen is its span: the walk of a
-    # Gen costs no more than its span has words, whatever its GEN shares,
-    # and the Gens older than a barrier are not walked at all.
+    # the first Gen over what remains of the budget. The walks cost no
+    # more than the budget has words, whatever the GENs share, and the
+    # Gens older than a barrier are not walked at all.
     for i in range(n_entries - 1, min_dead - 1, -1):
         p = entries[i].gen
-        span = entry_top(i) - entries[i].sp
         if p is NULL:
-            above_dead += span
+            above_dead += entry_top(i) - entries[i].sp
             above_min = i
             continue
-        cap = span // sizeof(long)
-        n = capped_size((<Gen>p).g, cap)
-        if n > cap:
+        n = capped_size((<Gen>p).g, budget - words)
+        if n > budget - words:
             found = i
             break
         words += n
@@ -414,8 +438,9 @@ cdef void compact_stack() noexcept:
         dead_bytes = above_dead
         min_dead = above_min
         # The holes left to reclaim are those younger than the barrier,
-        # under the rule of new_gen_impl().
-        if not dead_bytes or 2 * dead_bytes < entry_top(min_dead) - avma:
+        # and they must pay for the copies of the Gens younger than it.
+        # Otherwise they wait for more holes, or for a death.
+        if not dead_bytes or words * sizeof(long) > dead_bytes:
             return
 
     # ``words`` bounds what gcopy() allocates. Without room for the
@@ -618,11 +643,13 @@ cdef Gen new_gen_impl(GEN x, bint reclaim):
         return z
 
     # Reclaim the holes once they make half of the stack from the oldest
-    # one down: the bytes copied are then at most the bytes reclaimed, so
-    # the copying is amortized by the allocations that made the holes,
-    # and the stack in use stays below twice the live bytes. The holes
-    # older than a known barrier are not counted here (dead_bytes), so
-    # they do not make this fire in vain at every creation. Not inside a
+    # one down: the live spans there are then at most the holes, so the
+    # Gens that share nothing fit in the budget of compact_stack(), and
+    # the stack in use stays below twice the live bytes. The bytes that
+    # compact_stack() copies are at most the bytes it reclaims, so the
+    # copying is amortized by the allocations that made the holes. The
+    # holes older than a known barrier are not counted here (dead_bytes),
+    # so they do not make this fire in vain at every creation. Not inside a
     # Python callback of the GP evaluator, whose raw values may lie below
     # the oldest hole: the copies would overwrite them.
     if (dead_bytes and not callback_stack_limit and

@@ -295,3 +295,49 @@ def test_barrier_death_reclaims():
     used, w, empty = out[0].split()
     assert int(used) <= 3 * int(w) and empty == 'True', out
 
+
+def test_shallow_shared_rebind_bounded():
+    # A global rebound to a shallow result: mkcomplex() leaves three words
+    # on the stack, which point to two older live Gens, so a copy of the
+    # value is larger than the bytes its creation took. A dead Gen older
+    # than the two parts lies above them. If such a value were never
+    # copied, each rebinding would leave the bytes of the previous value
+    # behind and the stack would grow with the number of iterations.
+    out = run('''
+        h = pari(2)**3000
+        a = pari(5)**40
+        b = pari(11)**40
+        del h
+        y = None
+        for i in range(1000):
+            y = pari.complex(a, b)
+        s1 = stack()
+        for i in range(1000, 2000):
+            y = pari.complex(a, b)
+        s2 = stack()
+        print(s1, s2)
+    ''', timeout=20)
+    s1, s2 = map(int, out[0].split())
+    assert s1 < 4096 and s2 < 4096 and s1 == s2, (s1, s2)
+
+
+def test_pair_rebind_bounded():
+    # A global rebound to a pair of results created by one PARI call: the
+    # first Gen takes the bytes of both and the second none, so a copy of
+    # the second is larger than the bytes counted for it. If it were never
+    # copied, each rebinding would leave the previous pair behind and the
+    # stack would grow with the number of iterations.
+    out = run('''
+        a = pari(2)
+        y = None
+        for i in range(1000):
+            y = a.sqrtn(3)
+        s1 = stack()
+        for i in range(1000, 2000):
+            y = a.sqrtn(3)
+        s2 = stack()
+        print(s1, s2)
+    ''', timeout=20)
+    s1, s2 = map(int, out[0].split())
+    assert s1 < 4096 and s2 < 4096 and s1 == s2, (s1, s2)
+
