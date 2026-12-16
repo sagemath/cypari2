@@ -80,7 +80,8 @@ select = "*-macosx_x86_64"
 before-all = 'arch -x86_64 /bin/bash "{project}/.github/setup-macos-x86_64-pari.sh"'
 inherit.environment = "append"
 environment = { PARI_PREFIX = "/tmp/cypari2-pari-x86_64", PKG_CONFIG_LIBDIR = "/tmp/cypari2-gmp-x86_64/lib/pkgconfig", PKG_CONFIG_PATH = "", LDFLAGS = "-Wl,-rpath,/tmp/cypari2-pari-x86_64/lib" }
-config-settings = { setup-args = "-Dpari_prefix=/tmp/cypari2-pari-x86_64" }
+# The cross build cannot run Meson's PARI data-directory probe.
+config-settings = { setup-args = ["-Dpari_prefix=/tmp/cypari2-pari-x86_64", "-Dpari_datadir=/tmp/cypari2-pari-x86_64/share/pari"] }
 repair-wheel-command = [
     "delocate-wheel --require-archs {delocate_archs} -w {dest_dir} -v {wheel}",
     'python {project}/tools/bundle_pari_devel.py --include-dir "$PARI_PREFIX/include" {dest_dir}',
