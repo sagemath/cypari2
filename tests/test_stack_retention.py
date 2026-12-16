@@ -33,8 +33,8 @@ def run(code, timeout=120):
     output lines. A run longer than ``timeout`` seconds fails the test.
     """
     source = PREAMBLE + textwrap.dedent(code)
-    p = subprocess.run([sys.executable, '-c', source], capture_output=True,
-                       text=True, timeout=timeout)
+    p = subprocess.run([sys.executable, '-P', '-c', source],
+                       capture_output=True, text=True, timeout=timeout)
     assert p.returncode == 0, (p.returncode, p.stderr[-4000:])
     return p.stdout.splitlines()
 

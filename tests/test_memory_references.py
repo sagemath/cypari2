@@ -28,8 +28,8 @@ def run(code):
     output lines.
     """
     source = PREAMBLE + textwrap.dedent(code)
-    p = subprocess.run([sys.executable, '-c', source], capture_output=True,
-                       text=True, timeout=120)
+    p = subprocess.run([sys.executable, '-P', '-c', source],
+                       capture_output=True, text=True, timeout=120)
     assert p.returncode == 0, (p.returncode, p.stderr[-4000:])
     return p.stdout.splitlines()
 
