@@ -78,14 +78,17 @@ if [ -n "${PARI_PREFIX:-}" ]; then
     fi
     gmp_args=()
     if [ "$PLATFORM" = macos ]; then
-        if ! brew list --versions gmp >/dev/null; then
-            if [ "${PARI_INSTALL_DEPENDENCIES:-0}" != 1 ]; then
-                echo "GMP must already be installed; dependency installation is disabled" >&2
-                exit 1
+        if [ -z "${GMP_PREFIX:-}" ]; then
+            if ! brew list --versions gmp >/dev/null; then
+                if [ "${PARI_INSTALL_DEPENDENCIES:-0}" != 1 ]; then
+                    echo "GMP must already be installed; dependency installation is disabled" >&2
+                    exit 1
+                fi
+                brew install gmp
             fi
-            brew install gmp
+            GMP_PREFIX=$(brew --prefix gmp)
         fi
-        gmp_args=("--with-gmp=$(brew --prefix gmp)")
+        gmp_args=("--with-gmp=$GMP_PREFIX")
         SDKROOT=${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path)}
         export SDKROOT
         # Retain Homebrew's workaround for the macOS Clang miscompilation.

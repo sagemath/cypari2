@@ -171,14 +171,24 @@ jobs:
           python -I -m sage.doctest --force-lib sage-source/src/sage/libs/pari/convert_sage.pyx
 
   build_wheels:
-    name: Build wheels on ${{ matrix.os }}
+    name: Build wheels (${{ matrix.platform }})
     needs: make_sdist
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        # macOS 15 keeps GMP and the repaired wheels compatible with macOS 15.
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15-intel, macos-15]
+        # Keep the macOS 15 deployment floor; build and test x86_64 with Rosetta.
+        include:
+          - os: ubuntu-latest
+            platform: ubuntu-latest
+          - os: ubuntu-24.04-arm
+            platform: ubuntu-24.04-arm
+          - os: macos-15
+            platform: macos-15
+            macos-arch: arm64
+          - os: macos-15
+            platform: macos-15-x86_64
+            macos-arch: x86_64
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -194,14 +204,23 @@ jobs:
         env:
           SDIST_SHA256: ${{ needs.make_sdist.outputs.sha256 }}
         run: python .github/verify-sdist.py dist --sha256 "$SDIST_SHA256" --extract wheel-source >> "$GITHUB_OUTPUT"
+      - name: Ensure Rosetta is available
+        if: matrix.macos-arch == 'x86_64'
+        run: |
+          if ! arch -x86_64 /usr/bin/true; then
+            sudo softwareupdate --install-rosetta --agree-to-license
+          fi
+          arch -x86_64 /bin/bash -c 'test "$(uname -m)" = x86_64'
       - name: Build and test wheels from that sdist
         uses: pypa/cibuildwheel@v4.3.5
+        env:
+          CIBW_ARCHS_MACOS: ${{ matrix.macos-arch || 'auto64' }}
         with:
           package-dir: ${{ steps.verified.outputs.source }}
           config-file: pyproject.toml
       - uses: actions/upload-artifact@v7
         with:
-          name: release-wheels-${{ matrix.os }}
+          name: release-wheels-${{ matrix.platform }}
           path: wheelhouse/*.whl
           if-no-files-found: error
 
