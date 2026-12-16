@@ -340,4 +340,3 @@ def test_pair_rebind_bounded():
     ''', timeout=20)
     s1, s2 = map(int, out[0].split())
     assert s1 < 4096 and s2 < 4096 and s1 == s2, (s1, s2)
-
