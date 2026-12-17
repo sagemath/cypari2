@@ -13,7 +13,6 @@ repo_root=$(cd "$(dirname "$0")/.." && pwd)
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export MACOSX_DEPLOYMENT_TARGET=15.0
 export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
-export CFLAGS="-arch x86_64 ${CFLAGS:-}"
 export LDFLAGS="-arch x86_64"
 export GMP_PREFIX=/tmp/cypari2-gmp-x86_64
 
@@ -30,13 +29,15 @@ trap 'rm -rf "$work"' EXIT
     tar xf "$archive"
     cd "gmp-$gmp_version"
     # Avoid tuning the release wheels to the CPU features Rosetta reports.
-    ./configure --prefix="$GMP_PREFIX" --build=core2-apple-darwin --disable-static
+    # Let GMP choose its optimization flags for that baseline.
+    unset CFLAGS
+    CC="cc -arch x86_64" ./configure --prefix="$GMP_PREFIX" --build=core2-apple-darwin --disable-static
     jobs=$(sysctl -n hw.logicalcpu)
     make -j"$jobs"
     make install
 )
 test "$(lipo -archs "$GMP_PREFIX/lib/libgmp.dylib")" = x86_64
 
-bash "$repo_root/.install-pari.sh"
+CFLAGS="-arch x86_64 ${CFLAGS:-}" bash "$repo_root/.install-pari.sh"
 test "$(lipo -archs "$PARI_PREFIX/lib/libpari.dylib")" = x86_64
 otool -L "$PARI_PREFIX/lib/libpari.dylib" | grep -F "$GMP_PREFIX/lib/libgmp"
