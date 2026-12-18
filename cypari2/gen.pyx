@@ -57,7 +57,8 @@ AUTHORS:
 
 cimport cython
 
-from cpython.object cimport (Py_EQ, Py_NE, Py_LE, Py_GE, Py_LT, PyTypeObject)
+from cpython.object cimport Py_EQ, Py_NE, Py_LE, Py_GE, Py_LT
+from cpython.number cimport PyNumber_Index
 
 from cysignals.memory cimport sig_free, check_malloc
 from cysignals.signals cimport sig_check, sig_on, sig_off, sig_block, sig_unblock
@@ -69,7 +70,7 @@ from .convert cimport PyObject_AsGEN, gen_to_integer
 from .pari_instance cimport DEFAULT_BITPREC, get_var
 from .stack cimport (new_gen, new_gens2, new_gen_noclear,
                      clone_gen, clear_stack, reset_avma,
-                     remove_from_pari_stack, move_gens_to_heap)
+                     remove_from_pari_stack, move_gen_to_heap)
 from .closure cimport objtoclosure
 
 from .paridecl cimport *
@@ -140,7 +141,52 @@ cdef extern from *:
     GEN old_nfbasis(GEN x, GEN * y, GEN p)
 
 
-@cython.trashcan(True)
+cdef inline Gen Gen_new_ref(GEN g, GEN owner):
+    """
+    Return a ``Gen`` for ``g``, a component of the heap block ``owner``
+    (``NULL`` for a component of a universal constant), owning one count
+    on the block that holds ``g``.
+
+    A component that is a clone is a block of its own, held by its slot
+    and released when the slot is overwritten: the ``Gen`` takes its
+    count on ``g``. Any other component lies inside ``owner``.
+    """
+    if isclone(g):
+        gclone_refc(g)
+        return Gen_new(g, g)
+    if owner is not NULL:
+        gclone_refc(owner)
+    return Gen_new(g, owner)
+
+
+cdef inline void release_slot(GEN old) noexcept:
+    """
+    Release the reference held by a slot of a container that was just
+    overwritten.
+
+    A clone in a slot was stored by ``Gen.__setitem__``, which took one
+    count on it for the slot: that count is released here. Any other
+    component lies inside the container; it is left alone even if it
+    holds clones itself, since a ``Gen`` read earlier from it owns a
+    count on the container only and still reaches those clones through
+    its own slots.
+    """
+    if isclone(old):
+        gunclone_deep(old)
+
+
+cdef object Gen_slice(Gen self, inds):
+    """
+    Return the vector of the entries of ``self`` at the indices ``inds``.
+
+    This holds the generator expression outside of ``Gen.__getitem__``:
+    Cython allocates the closure scope of a generator expression at the
+    entry of the enclosing function, so a generator inside ``__getitem__``
+    would cost an allocation for every read of an entry.
+    """
+    return objtogen(self[i] for i in inds)
+
+
 cdef class Gen(Gen_base):
     """
     Wrapper for a PARI ``GEN`` with memory management.
@@ -155,7 +201,7 @@ cdef class Gen(Gen_base):
         raise RuntimeError("PARI objects cannot be instantiated directly; use pari(x) to convert x to PARI")
 
     def __dealloc__(self):
-        if self.next is not None:
+        if self.stack_slot != 0:
             # stack
             remove_from_pari_stack(self)
         elif self.address is not NULL:
@@ -170,7 +216,13 @@ cdef class Gen(Gen_base):
         In this case, ``g`` should point to some location in the memory
         allocated by ``self``. This will not allocate any new memory:
         the newly returned ``Gen`` will point to the memory allocated
-        for ``self``.
+        for ``self``, and owns one count on the heap block holding it.
+
+        That block is ``g`` itself when ``g`` is a clone (a reference
+        stored by :meth:`__setitem__`), and the block of ``self``
+        otherwise. A clone stored in a slot is a block of its own, which
+        overwriting the slot releases: a ``Gen`` owning a count on
+        ``self`` only would then point to freed memory.
 
         .. NOTE::
 
@@ -191,22 +243,23 @@ cdef class Gen(Gen_base):
         >>> pari("[[1, 2], 3]")[0][1]  # indirect doctest
         2
         """
-        if self.next is not None:
+        if self.stack_slot != 0:
             raise TypeError("cannot create reference to PARI stack (call fixGEN() first)")
         if is_on_stack(g):
             raise ValueError("new_ref() called with GEN which does not belong to parent")
 
-        if self.address is not NULL:
-            gclone_refc(self.address)
-        return Gen_new(g, self.address)
+        return Gen_new_ref(g, self.address)
 
     cdef GEN fixGEN(self) except NULL:
         """
         Return the PARI ``GEN`` corresponding to ``self`` which is
         guaranteed not to change.
+
+        A ``Gen`` on the PARI stack is moved to the heap; the other
+        stack Gens stay where they are.
         """
-        if self.next is not None:
-            move_gens_to_heap(self.sp())
+        if self.stack_slot != 0:
+            move_gen_to_heap(self)
         return self.g
 
     cdef GEN ref_target(self) except NULL:
@@ -415,7 +468,10 @@ cdef class Gen(Gen_base):
 
         # Now iterate over the vector v
         x = v.fixGEN()
-        return (v.new_ref(gel(x, i)) for i in range(1, lg(x)))
+        # After fixGEN(), v is a clone or a constant, never on the stack,
+        # so the checks of new_ref() cannot fail; Gen_new_ref() skips
+        # them, in particular the read of the thread-local stack bounds.
+        return (Gen_new_ref(gel(x, i), v.address) for i in range(1, lg(x)))
 
     def list(self):
         """
@@ -1325,6 +1381,8 @@ cdef class Gen(Gen_base):
         cdef Py_ssize_t i, j, k
         cdef object ind
         cdef int pari_type
+        cdef GEN col
+        cdef GEN x
 
         pari_type = typ(self.g)
 
@@ -1339,16 +1397,11 @@ cdef class Gen(Gen_base):
             if j < 0 or j >= glength(self.g):
                 raise IndexError("column index out of range")
 
-            ind = (i, j)
-
-            if self.itemcache is not None and ind in self.itemcache:
-                return self.itemcache[ind]
-            else:
-                # Create a new Gen as child of self
-                # and store it in itemcache
-                val = self.new_ref(gmael(self.fixGEN(), j+1, i+1))
-                self.cache(ind, val)
-                return val
+            # The column may be a clone stored by M[j] = col; then the
+            # entry lies in that block, which the new Gen owns.
+            col = gel(self.fixGEN(), j+1)
+            return Gen_new_ref(gel(col, i+1),
+                               col if isclone(col) else self.address)
 
         elif isinstance(n, slice):
             l = glength(self.g)
@@ -1366,7 +1419,7 @@ cdef class Gen(Gen_base):
                 if step==-1:
                     return self.vecextract('"'+str(start+1)+".."+str(stop+2)+'"')
             # slow call
-            return objtogen(self[i] for i in inds)
+            return Gen_slice(self, inds)
 
         # Index is not a tuple or slice, convert to integer
         i = n
@@ -1392,19 +1445,6 @@ cdef class Gen(Gen_base):
         elif i < 0 or i >= glength(self.g):
             raise IndexError("index out of range")
 
-        elif pari_type == t_VEC or pari_type == t_MAT:
-            # t_VEC    : row vector        [ code ] [  x_1  ] ... [  x_k  ]
-            # t_MAT    : matrix            [ code ] [ col_1 ] ... [ col_k ]
-            ind = i
-            if self.itemcache is not None and ind in self.itemcache:
-                return self.itemcache[ind]
-            else:
-                # Create a new Gen as child of self
-                # and store it in itemcache
-                val = self.new_ref(gel(self.fixGEN(), i+1))
-                self.cache(ind, val)
-                return val
-
         elif pari_type == t_VECSMALL:
             # t_VECSMALL: vec. small ints  [ code ] [ x_1 ] ... [ x_k ]
             return self.g[i+1]
@@ -1417,8 +1457,17 @@ cdef class Gen(Gen_base):
             return self.component(i+1)
 
         else:
-            # generic code for other types
-            return self.new_ref(gel(self.fixGEN(), i+1))
+            # t_VEC    : row vector        [ code ] [  x_1  ] ... [  x_k  ]
+            # t_MAT    : matrix            [ code ] [ col_1 ] ... [ col_k ]
+            # and the other types with components; the entry is a new
+            # Gen pointing into the block of self
+            # After fixGEN(), self is a clone or a constant, never on the
+            # stack, so the checks of new_ref() cannot fail. fixGEN() may
+            # move self to the heap and change self.address, hence the
+            # separate statement: C does not fix the order of evaluation
+            # of arguments.
+            x = self.fixGEN()
+            return Gen_new_ref(gel(x, i+1), self.address)
 
     def __setitem__(self, n, y):
         r"""
@@ -1515,6 +1564,7 @@ cdef class Gen(Gen_base):
         <... 'cypari2.gen.Gen'>
         """
         cdef Py_ssize_t i, j
+        cdef GEN old
         cdef Gen x = objtogen(y)
 
         if isinstance(n, tuple):
@@ -1531,12 +1581,13 @@ cdef class Gen(Gen_base):
             if j < 0 or j >= glength(self.g):
                 raise IndexError("column j(=%s) must be between 0 and %s" % (j, self.ncols()-1))
 
-            self.cache((i, j), x)
             # Ensure self is on the heap before assigning a cloned reference
             if not is_universal_constant(x.g):
                 self.fixGEN()
             xt = x.ref_target()
+            old = gcoeff(self.g, i+1, j+1)
             set_gcoeff(self.g, i+1, j+1, xt)
+            release_slot(old)
             return
 
         elif isinstance(n, slice):
@@ -1558,19 +1609,26 @@ cdef class Gen(Gen_base):
         if i < 0 or i >= glength(self.g):
             raise IndexError("index (%s) must be between 0 and %s" % (i, glength(self.g)-1))
 
-        self.cache(i, x)
+        if typ(self.g) == t_LIST:
+            # listput allocates the data block and the element clone of
+            # the list, which a list left on the stack would leak, even
+            # for a universal constant. The clone is owned by the list;
+            # a read of a list returns a copy.
+            self.fixGEN()
+            listput(self.g, x.g, i+1)
+            return
+
         # Ensure self is on the heap before assigning a cloned reference
         if not is_universal_constant(x.g):
             self.fixGEN()
         xt = x.ref_target()
-        if typ(self.g) == t_LIST:
-            listput(self.g, xt, i+1)
-        else:
-            # Correct indexing for t_POLs
-            if typ(self.g) == t_POL:
-                i += 1
-            # Actually set the value
-            set_gel(self.g, i+1, xt)
+        # Correct indexing for t_POLs
+        if typ(self.g) == t_POL:
+            i += 1
+        # Actually set the value
+        old = gel(self.g, i+1)
+        set_gel(self.g, i+1, xt)
+        release_slot(old)
 
     def __len__(self):
         return glength(self.g)
@@ -2465,8 +2523,8 @@ cdef class Gen(Gen_base):
         """
         if precision < 0:
             precision = precdl  # Global PARI series precision
-        sig_on()
         cdef long vn = get_var(v)
+        sig_on()
         if typ(f.g) == t_VEC:
             # The precision flag is ignored for vectors, so we first
             # convert the vector to a polynomial.
@@ -2887,8 +2945,11 @@ cdef class Gen(Gen_base):
         >>> [pari(n).bernfrac() for n in range(10)]
         [1, -1/2, 1/6, 0, -1/30, 0, 1/42, 0, -1/30, 0]
         """
+        # Through __index__, which refuses a non-integer: the implicit
+        # conversion to a C long goes through __int__, which truncates.
+        cdef long n = PyNumber_Index(self)
         sig_on()
-        return new_gen(bernfrac(self))
+        return new_gen(bernfrac(n))
 
     def bernreal(self, unsigned long precision=DEFAULT_BITPREC):
         r"""
@@ -2904,8 +2965,9 @@ cdef class Gen(Gen_base):
         >>> pari(18).bernreal()
         54.9711779448622
         """
+        cdef long n = PyNumber_Index(self)
         sig_on()
-        return new_gen(bernreal(self, prec_bits_to_pari(precision)))
+        return new_gen(bernreal(n, prec_bits_to_pari(precision)))
 
     def besselk(nu, x, unsigned long precision=DEFAULT_BITPREC):
         """
@@ -3110,8 +3172,9 @@ cdef class Gen(Gen_base):
         >>> [pari(n).fibonacci() for n in range(10)]
         [0, 1, 1, 2, 3, 5, 8, 13, 21, 34]
         """
+        cdef long n = PyNumber_Index(self)
         sig_on()
-        return new_gen(fibo(self))
+        return new_gen(fibo(n))
 
     def issquare(x, find_root=False):
         """
@@ -3644,8 +3707,9 @@ cdef class Gen(Gen_base):
 
         .. _galoissubfields: https://pari.math.u-bordeaux.fr/dochtml/html.stable/Functions_related_to_general_number_fields.html#galoissubfields
         """
+        cdef long vn = get_var(v)
         sig_on()
-        return new_gen(galoissubfields(self.g, flag, get_var(v)))
+        return new_gen(galoissubfields(self.g, flag, vn))
 
     def nfeltval(self, x, p):
         """
@@ -4190,7 +4254,7 @@ cdef class Gen(Gen_base):
         sig_on()
         # if this matrix has no columns
         # then it has no rows.
-        if self.ncols() == 0:
+        if glength(self.g) == 0:
             sig_off()
             return 0
         n = glength(gel(self.g, 1))
@@ -4577,6 +4641,8 @@ cdef class Gen(Gen_base):
         """
         cdef Gen t0 = objtogen(z)
         cdef GEN g0 = t0.g
+        # The check runs PARI computations of its own and may raise.
+        cdef bint fix_flag1 = flag == 1 and have_ellwp_flag1_bug()
 
         sig_on()
         # Polynomial or rational function as input:
@@ -4587,7 +4653,7 @@ cdef class Gen(Gen_base):
             g0 = rfrac_to_ser(g0, n+4)
 
         cdef GEN r = ellwp0(self.g, g0, flag, prec_bits_to_pari(precision))
-        if flag == 1 and have_ellwp_flag1_bug():
+        if fix_flag1:
             # Work around ellwp() bug: double the second element
             set_gel(r, 2, gmulgs(gel(r, 2), 2))
         return new_gen(r)
@@ -4629,20 +4695,6 @@ cdef class Gen(Gen_base):
         NotImplementedError: the method allocatemem() should not be used; use pari.allocatemem() instead
         """
         raise NotImplementedError("the method allocatemem() should not be used; use pari.allocatemem() instead")
-
-
-cdef int Gen_clear(self) except -1:
-    """
-    Implementation of tp_clear() for Gen. We need to override Cython's
-    default since we do not want self.next to be cleared: it is crucial
-    that the next Gen stays alive until remove_from_pari_stack(self) is
-    called by __dealloc__.
-    """
-    # Only itemcache needs to be cleared
-    (<Gen>self).itemcache = None
-
-
-(<PyTypeObject*>Gen).tp_clear = Gen_clear
 
 
 @cython.boundscheck(False)

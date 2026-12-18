@@ -13,6 +13,7 @@ cdef void clear_stack() noexcept
 cdef void reset_avma() noexcept
 
 cdef void remove_from_pari_stack(Gen self) noexcept
+cdef int move_gen_to_heap(Gen self) except -1
 cdef int move_gens_to_heap(pari_sp lim) except -1
 cdef int move_gens_above_to_heap(Gen boundary) except -1
 

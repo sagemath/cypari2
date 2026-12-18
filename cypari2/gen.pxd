@@ -28,26 +28,10 @@ cdef class Gen(Gen_base):
     cdef inline pari_sp sp(self) noexcept:
         return <pari_sp>self.address
 
-    # The Gen objects on the PARI stack form a linked list, from the
-    # bottom to the top of the stack. This makes sense since we can only
-    # deallocate a Gen which is on the bottom of the PARI stack. If this
-    # is the last object on the stack, then next = top_of_stack
-    # (a singleton object).
-    #
-    # In the clone and constant cases, this is None.
-    cdef Gen next
-
-    # A cache for __getitem__. Initially, this is None but it will be
-    # turned into a dict when needed.
-    cdef dict itemcache
-
-    cdef inline int cache(self, key, value) except -1:
-        """
-        Add ``(key, value)`` to ``self.itemcache``.
-        """
-        if self.itemcache is None:
-            self.itemcache = {}
-        self.itemcache[key] = value
+    # For a Gen on the PARI stack, 1 + the index of its entry in the
+    # registry of the stack Gens (see stack.pyx). In the clone and
+    # constant cases, this is 0, the value that Gen.__new__ leaves.
+    cdef Py_ssize_t stack_slot
 
     cdef Gen new_ref(self, GEN g)
 
