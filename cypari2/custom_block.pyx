@@ -7,6 +7,7 @@
 
 from cysignals.signals cimport add_custom_signals
 from .stack cimport reset_avma
+from .closure cimport recover_evaluator
 
 cdef extern from "pari/pari.h":
     int     PARI_SIGINT_block, PARI_SIGINT_pending
@@ -16,8 +17,10 @@ cdef int custom_signal_is_blocked() noexcept:
 
 cdef void custom_signal_unblock() noexcept:
     global PARI_SIGINT_block
-    PARI_SIGINT_block = 0
+    PARI_SIGINT_block = 1
+    recover_evaluator()
     reset_avma()
+    PARI_SIGINT_block = 0
 
 cdef void custom_set_pending_signal(int sig) noexcept:
     global PARI_SIGINT_pending
