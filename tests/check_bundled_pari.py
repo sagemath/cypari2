@@ -1,6 +1,7 @@
 """
 Check that other projects can compile against the PARI library bundled in a
-cypari2 wheel, using the pkg-config file ``pari.pc`` shipped with cypari2.
+cypari2 wheel, using the pkg-config file ``pari.pc`` shipped with cypari2, and
+that PARI uses the data files bundled in the wheel.
 
 Run by cibuildwheel on the repaired wheels.
 """
@@ -133,6 +134,19 @@ def main() -> None:
         if pari(2) + 3 != 5 or probe.probe_add(2, 3) != 5:
             raise AssertionError("Library compiled against pari.pc does not work")
         print("Library compiled against pari.pc shares the PARI library with cypari2")
+
+    datadir = package_dir / "share" / "pari"
+    if Path(str(pari.default("datadir"))).resolve() != datadir:
+        raise AssertionError(
+            f"PARI uses the data directory {pari.default('datadir')}, not {datadir}"
+        )
+    # Needs the bundled Galois data
+    if pari("polgalois(x^8 - 2)")[0] != 16:
+        raise AssertionError("polgalois(x^8 - 2) returned a wrong result")
+    # Needs the bundled modular polynomials of seadata-small
+    if pari("ellmodulareqn(3)[1] != x^4 + 36*x^3 + 270*x^2 + (-y + 756)*x + 729"):
+        raise AssertionError("ellmodulareqn(3) returned a wrong result")
+    print(f"PARI uses the data bundled in {datadir}")
 
     if sys.platform == "linux":
         maps = Path("/proc/self/maps").read_text().splitlines()
