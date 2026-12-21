@@ -481,14 +481,19 @@ include 'auto_instance.pxi'
 
 
 cdef class Pari(Pari_auto):
-    def __cinit__(self, *args, **kwds):
+    def __cinit__(self, size_t size=8000000, size_t sizemax=0,
+                  unsigned long maxprime=500000, factorlimit=None,
+                  **defaults):
         r"""
         (Re)-initialize the PARI library.
 
         The table of primes is built here, with the ``maxprime`` and
         ``factorlimit`` given to the constructor: PARI computes the
         product of the primes up to ``factorlimit`` at that point, which
-        dominates the start-up time.
+        dominates the start-up time. Both are converted and checked
+        before PARI is started, so a wrong value leaves it untouched;
+        the table is built last, so an interrupt there still leaves
+        PARI usable (with a small table) and the error is raised.
 
         Tests:
 
@@ -502,11 +507,21 @@ cdef class Pari(Pari_auto):
         if avma:
             return
 
-        # Take 1MB as minimal stack. The table of primes is built
-        # below, once maxprime and factorlimit are known.
+        # Check maxprime and factorlimit before PARI is started: an
+        # error after pari_init_opts would leave it half-initialized.
+        # PARI's default factorlimit is 2^20 (synchronize_primelimits in
+        # src/language/forprime.c); the bound on maxprime is that of
+        # init_primes.
+        cdef unsigned long flimit = 1 << 20
+        if factorlimit is not None:
+            flimit = factorlimit
+        if maxprime > 436273289:
+            raise ValueError("Cannot compute primes beyond 436273290")
+
+        # Take 1MB as minimal stack. The table of primes is built at
+        # the end, once everything else is set up.
         pari_init_opts(1000000 * sizeof(long), 0, INIT_DFTm | INIT_noPRIMEm)
         after_resize()
-
 
         # Disable PARI's stack overflow checking which is incompatible
         # with multi-threading.
@@ -514,21 +529,6 @@ cdef class Pari(Pari_auto):
 
         _pari_init_error_handling()
         _pari_init_closure()
-
-        # PARI's default factorlimit is 2^20 (synchronize_primelimits in
-        # src/language/forprime.c)
-        cdef unsigned long maxprime = 500000
-        cdef unsigned long factorlimit = 1 << 20
-        if len(args) > 2:
-            maxprime = args[2]
-        maxprime = kwds.get("maxprime", maxprime)
-        if len(args) > 3 and args[3] is not None:
-            factorlimit = args[3]
-        if kwds.get("factorlimit") is not None:
-            factorlimit = kwds["factorlimit"]
-        sig_on()
-        cypari2_init_primes(maxprime, factorlimit)
-        sig_off()
 
         # Set printing functions
         global pariOut, pariErr
@@ -567,6 +567,17 @@ cdef class Pari(Pari_auto):
         if ep:
             ep.value = <void*>patched_parisizemax
 
+        # Build the table of primes last. If it is interrupted, build a
+        # small one (maxprime = 0, as before this option existed) so
+        # that PARI stays usable, and raise the interrupt.
+        try:
+            sig_on()
+            cypari2_init_primes(maxprime, flimit)
+            sig_off()
+        except BaseException:
+            cypari2_init_primes(0, min(flimit, 1 << 20))
+            raise
+
     def __init__(self, size_t size=8000000, size_t sizemax=0,
                  unsigned long maxprime=500000, factorlimit=None,
                  **defaults):
@@ -590,7 +601,12 @@ cdef class Pari(Pari_auto):
           bound for trial division in factorization; PARI also
           computes the product of the primes up to this bound when it
           starts, so a smaller value makes ``Pari()`` start faster (only
-          with PARI 2.18.1 or later)
+          with PARI 2.18.1 or later). The gain is for the first
+          ``Pari()`` of the process only: on a PARI that is already
+          initialized, ``factorlimit`` only changes the default and the
+          product of the primes is not recomputed (unless ``maxprime``
+          also grows the table). ``maxprime`` alone does not shorten the
+          start-up, since PARI raises the table to ``factorlimit``.
 
         - ``**defaults`` -- any other PARI default, as with
           :meth:`default`, e.g. ``factor_proven=0`` or ``nbthreads=1``
@@ -619,8 +635,13 @@ cdef class Pari(Pari_auto):
         500000
         >>> Pari(maxprime=20000).default("primelimit")
         20000
+        >>> old = Pari().default("factorlimit")
         >>> Pari(factorlimit=10000, factor_proven=0).default("factor_proven")
         0
+        >>> Pari().default("factorlimit")
+        10000
+        >>> Pari(factorlimit=old, factor_proven=1).default("factor_proven")
+        1
 
         For more information about how precision works in the PARI
         interface, see :mod:`cypari2.pari_instance`.
