@@ -19,7 +19,7 @@ import pytest
 def run(code):
     """Run ``code`` in a new Python process and return its output."""
     out = subprocess.run(
-        [sys.executable, "-c", textwrap.dedent(code)],
+        [sys.executable, "-P", "-c", textwrap.dedent(code)],
         capture_output=True, text=True, check=True, timeout=120,
     )
     return out.stdout.split()
