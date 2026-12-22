@@ -5,8 +5,8 @@
 #                  https://www.gnu.org/licenses/
 #*****************************************************************************
 """
-The first ``Pari()`` of a process builds the table of primes in
-``__cinit__``: each case runs in a new Python process.
+The first ``Pari()`` of a process starts PARI and builds the table of
+primes: each case runs in a new Python process.
 """
 
 import subprocess
@@ -52,3 +52,47 @@ def test_wrong_first_pari_leaves_pari_usable(call, error):
         pari = Pari()
         print(pari("2 + 2"), pari.default("primelimit"))
     """) == ["raised", "4", "500000"]
+
+
+def test_raised_factorlimit_rebuilds_product_of_primes():
+    # 1022117 = 1009 * 1013 is coprime to the product of the primes up
+    # to 1000 and below 10000^2: PARI returns it as a prime if
+    # factorlimit is raised without the product. The table of primes
+    # of the first call is larger than the default maxprime of the
+    # second one, which then has no other reason to rebuild it.
+    assert run("""
+        from cypari2 import Pari
+        pari = Pari(maxprime=10**6, factorlimit=1000)
+        pari = Pari(factorlimit=10000)
+        print(pari.default("factorlimit"))
+        print(pari(1022117).factor())
+        print(pari(1022117).moebius())
+    """) == ["10000", "[1009,", "1;", "1013,", "1]", "1"]
+
+
+def test_first_pari_with_large_factorlimit():
+    # The product of the primes up to 5*10^6 does not fit in the stack
+    # PARI is started with.
+    assert run("""
+        from cypari2 import Pari
+        pari = Pari(size=10**8, factorlimit=5*10**6)
+        print(pari.default("factorlimit"), pari.default("primelimit"))
+        print(pari(1022117).factor())
+    """) == ["5000000", "500000", "[1009,", "1;", "1013,", "1]"]
+
+
+def test_failed_factorlimit_keeps_the_former_one():
+    # Where the product of the primes up to 10^7 overflows the default
+    # stack, factorlimit and the product stay as they were.
+    assert run("""
+        from cypari2 import Pari, PariError
+        pari = Pari()
+        expected = pari.default("factorlimit")
+        try:
+            Pari(factorlimit=10**7)
+            expected = 10**7
+        except PariError:
+            pass
+        print(pari.default("factorlimit") == expected)
+        print(pari(1022117).factor())
+    """) == ["True", "[1009,", "1;", "1013,", "1]"]
