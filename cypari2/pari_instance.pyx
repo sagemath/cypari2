@@ -309,7 +309,10 @@ cdef extern from *:
     """
     #include <pari/pari.h>
     #if PARI_VERSION_CODE >= PARI_VERSION(2,18,1)
-    #define cypari2_initprimetable(M, F) initprimetable(M, F)
+    /* The product of the primes starts at 3: with a smaller factorlimit,
+     * initprimetable reads past an empty list and factoring crashes. */
+    static void cypari2_initprimetable(ulong M, ulong F)
+    { initprimetable(M, F < 3 ? 3 : F); }
     /* Bound that the table of primes was built for. maxprime() is the
      * largest prime below it, so comparing a requested bound with
      * maxprime() would rebuild the table on every request. */

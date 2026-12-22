@@ -96,3 +96,17 @@ def test_failed_factorlimit_keeps_the_former_one():
         print(pari.default("factorlimit") == expected)
         print(pari(1022117).factor())
     """) == ["True", "[1009,", "1;", "1013,", "1]"]
+
+
+@pytest.mark.parametrize("factorlimit", [0, 1, 2, 3])
+def test_first_pari_with_tiny_factorlimit(factorlimit):
+    # The product of the primes starts at 3: a table built for less left
+    # it empty, and factoring crashed.
+    assert run(f"""
+        from cypari2 import Pari
+        pari = Pari(factorlimit={factorlimit})
+        print(pari.default("factorlimit"))
+        print(pari(1022117).factor())
+        pari = Pari(factorlimit=10000)
+        print(pari(1022117).factor())
+    """) == [str(factorlimit)] + ["[1009,", "1;", "1013,", "1]"] * 2
