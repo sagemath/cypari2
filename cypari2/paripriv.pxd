@@ -25,6 +25,7 @@ cdef extern from "pari/paripriv.h":
         pariout_t *fmt
         unsigned long flags
         ulong primelimit    # deprecated
+        ulong factorlimit
 
     extern gp_data* GP_DATA
 
