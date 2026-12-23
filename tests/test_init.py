@@ -72,13 +72,14 @@ def test_raised_factorlimit_rebuilds_product_of_primes():
 
 def test_first_pari_with_large_factorlimit():
     # The product of the primes up to 5*10^6 does not fit in the stack
-    # PARI is started with.
+    # PARI is started with. primelimit goes first: PARI 2.17 raises it
+    # to factorlimit when the latter is read.
     assert run("""
         from cypari2 import Pari
         pari = Pari(size=10**8, factorlimit=5*10**6)
-        print(pari.default("factorlimit"), pari.default("primelimit"))
+        print(pari.default("primelimit"), pari.default("factorlimit"))
         print(pari(1022117).factor())
-    """) == ["5000000", "500000", "[1009,", "1;", "1013,", "1]"]
+    """) == ["500000", "5000000", "[1009,", "1;", "1013,", "1]"]
 
 
 def test_failed_factorlimit_keeps_the_former_one():

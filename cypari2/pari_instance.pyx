@@ -324,11 +324,22 @@ cdef extern from *:
     /* factorlimit of a PARI started without arguments. */
     #define cypari2_default_factorlimit() (1UL << 20)
     #else
-    /* initprimetable takes no factorlimit: there is no product of the
-     * primes to keep in step with the default. */
-    #define cypari2_initprimetable(M, F) initprimetable(M)
+    /* initprimetable takes no factorlimit: it builds the product of the
+     * primes up to the default in force, and does not tell its bound.
+     * Keep it here, 0 while it is not known. */
+    static ulong cypari2_prodlimit = 0;
+    static void cypari2_initprimetable(ulong M, ulong F)
+    {
+      ulong old = GP_DATA->factorlimit;
+      if (F < 3) F = 3;
+      cypari2_prodlimit = 0;
+      GP_DATA->factorlimit = F;
+      initprimetable(M);
+      GP_DATA->factorlimit = old;
+      cypari2_prodlimit = minuu(M, F);
+    }
     #define cypari2_primes_bound() maxprime()
-    #define cypari2_prodprimes_bound() ULONG_MAX
+    #define cypari2_prodprimes_bound() cypari2_prodlimit
     #define cypari2_default_factorlimit() (GP_DATA->factorlimit)
     #endif
     #define cypari2_factorlimit() (GP_DATA->factorlimit)
@@ -381,6 +392,8 @@ cdef int build_primes(unsigned long M, unsigned long F) except -1:
         sig_on()
         cypari2_initprimetable(table, oldF)
         sig_off()
+        # Before PARI 2.18.1 the default was changed for the call
+        GP_DATA.factorlimit = oldF
         raise
     return 0
 
@@ -729,9 +742,11 @@ cdef class Pari(Pari_auto):
         # Increase the table of primes if needed, then set factorlimit:
         # the product of the primes has to cover it first.
         build_primes(maxprime, flimit)
-        GP_DATA.primelimit = maxprime
         if flimit != cypari2_factorlimit():
             self.default("factorlimit", flimit)
+        # Last: PARI 2.17 raises primelimit to factorlimit when the
+        # latter is set
+        GP_DATA.primelimit = maxprime
         startup_primes = False
         for key, value in defaults.items():
             self.default(key, value)
