@@ -63,6 +63,8 @@ cdef extern from *:
     cypari2_recover(struct gp_context *rec)
     {
         struct pari_evalstate state;
+        /* skip if PARI is not initialized on this thread */
+        if (!pari_mainstack) return;
         if (!rec)
         { /* as err_recover() */
             evalstate_reset();
