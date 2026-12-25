@@ -50,14 +50,40 @@ cdef extern from *:
         if (frame == NULL)
             return;
         memcpy(state->env, frame->env, sizeof(frame->env));
-        state->sig_on_count = frame->sig_on_count;
         state->block_sigint = frame->block_sigint;
+        state->sig_on_count = frame->sig_on_count;
         state->s = frame->message;
         free(frame);
+    }
+
+    /* Recover from a long jump back to sig_on() as from a PARI error: on an
+     * interrupt, cysignals jumps without calling pari_err().  rec is the
+     * context saved on entry to the innermost Python callback, or NULL. */
+    static void
+    cypari2_recover(struct gp_context *rec)
+    {
+        struct pari_evalstate state;
+        /* skip if PARI is not initialized on this thread */
+        if (!pari_mainstack) return;
+        if (!rec)
+        { /* as err_recover() */
+            evalstate_reset();
+            killallfiles();
+            iferr_env = NULL;
+            return;
+        }
+        /* after a PARI error, err_recover() already reset the evaluator */
+        if (evalstate_get_trace() < rec->eval.trace) return;
+        /* as iferrpari(), but leave avma to reset_avma() */
+        state = rec->eval; state.avma = avma;
+        evalstate_restore(&state);
+        parsestate_restore(&rec->parse);
+        iferr_env = NULL; /* as set by call_python_with_context() */
     }
     """
     void *cypari2_callback_signal_push(void *state) noexcept
     void cypari2_callback_signal_pop(void *state, void *saved) noexcept
+    void cypari2_recover(gp_context *rec) noexcept
 
 
 cdef void *callback_signal_push() except NULL:
@@ -71,3 +97,9 @@ cdef void *callback_signal_push() except NULL:
 cdef void callback_signal_pop(void *saved) noexcept:
     """Restore the PARI caller's cysignals jump target."""
     cypari2_callback_signal_pop(<void *>&cysigs, saved)
+
+cdef void recover_evaluator() noexcept:
+    """
+    Recover the GP evaluator after a long jump back to ``sig_on()``.
+    """
+    cypari2_recover(enclosing_callback)
