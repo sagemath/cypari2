@@ -38,7 +38,7 @@ dev = [
     "pkgconf>=2.4.3.post2",
     "pytest>=8.4.2",
 ]
-doc = ["sphinx"]
+doc = ["docutils>=0.23.1", "sphinx"]
 
 [tool.cibuildwheel]
 build = ["cp313-*", "cp314-*", "cp315-*"]
