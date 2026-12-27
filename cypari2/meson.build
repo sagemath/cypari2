@@ -36,6 +36,8 @@ add_project_arguments('-I', meson.current_source_dir(), language: 'cython')
 add_project_arguments('-I', meson.current_build_dir(), language: 'cython')
 
 foreach name, pyx : extension_data
+  # Keep Cython's package-relative traceback filenames usable after installation.
+  py.install_sources(pyx, subdir: 'cypari2')
   py.extension_module(
     name,
     sources: pyx,
