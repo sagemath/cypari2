@@ -9,7 +9,9 @@ after meson has written ``cypari2/pari.pc``, and they rename the library
 
 - adds the PARI headers to the wheel, as ``cypari2/pari/*.h``,
 - rewrites ``cypari2/pari.pc`` to point to the bundled library and headers,
-- on macOS, sets the install name of the bundled library to ``@rpath/<name>``.
+- on macOS, sets the install name of the bundled library to ``@rpath/<name>``,
+- adds PARI's data packages galdata and seadata-small, as
+  ``cypari2/share/pari/galdata/*`` and ``cypari2/share/pari/seadata/*``.
 
 Projects compiling against ``pari.pc`` then link the same libpari as cypari2.
 This matters: a second copy of PARI in the same process has its own PARI stack
@@ -29,7 +31,10 @@ import io
 import re
 import shutil
 import subprocess
+import tarfile
 import tempfile
+import time
+import urllib.request
 import zipfile
 from pathlib import Path, PurePosixPath
 
@@ -53,6 +58,14 @@ Cflags: -I${{includedir}}
 Libs: ${{libdir}}/{name} -Wl,-rpath,${{libdir}}
 """
 
+DATA_URL = "https://pari.math.u-bordeaux.fr/pub/pari/packages/{}.tgz"
+# PARI's data packages to bundle, with the SHA-256 checksums of their archives.
+DATA_PACKAGES = {
+    "galdata": "b7c1650099b24a20bdade47a85a928351c586287f0d4c73933313873e63290dd",
+    "seadata-small": "bf5be913472b268df7f1242f94c68113fcacceb30c280507447ff2be62760a8f",
+}
+DATA_DIR = PurePosixPath("cypari2/share/pari")
+
 
 def record_hash(data: bytes) -> str:
     digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest())
@@ -72,7 +85,62 @@ def set_install_name(data: bytes, name: str) -> bytes:
         return path.read_bytes()
 
 
-def bundle_pari_devel(wheel: Path, include_dir: Path) -> None:
+def download(url: str, attempts: int = 3) -> bytes:
+    for attempt in range(1, attempts + 1):
+        try:
+            with urllib.request.urlopen(url, timeout=60) as response:
+                return response.read()
+        except OSError as error:
+            if attempt == attempts:
+                raise SystemExit(f"Could not download {url}: {error}")
+            print(f"Downloading {url} failed ({error}), retrying")
+            time.sleep(5 * attempt)
+    raise AssertionError("unreachable")
+
+
+def load_data_package(package: str, archive_dir: Path | None) -> dict[str, bytes]:
+    """
+    Return the files of one of PARI's data packages, by their path in the wheel.
+
+    The archive ``<package>.tgz`` is taken from ``archive_dir``, or downloaded
+    if that is ``None``. Its files ``data/<dir>/<name>`` go to
+    ``cypari2/share/pari/<dir>/<name>``.
+    """
+    archive = f"{package}.tgz"
+    if archive_dir:
+        data = (archive_dir / archive).read_bytes()
+    else:
+        data = download(DATA_URL.format(package))
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != DATA_PACKAGES[package]:
+        raise SystemExit(
+            f"Unexpected SHA-256 checksum of {archive}: {digest}, "
+            f"expected {DATA_PACKAGES[package]}"
+        )
+    files = {}
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+        for member in tar:
+            parts = PurePosixPath(member.name).parts
+            if member.isfile() and parts[0] == "data" and len(parts) == 3:
+                files[str(DATA_DIR.joinpath(*parts[1:]))] = tar.extractfile(
+                    member
+                ).read()
+    if not files:
+        raise SystemExit(f"No files found in data/*/ of {archive}")
+    return files
+
+
+def load_data(archive_dir: Path | None) -> dict[str, bytes]:
+    """Return the files of all bundled data packages, by their path in the wheel."""
+    files = {}
+    for package in DATA_PACKAGES:
+        files.update(load_data_package(package, archive_dir))
+    return files
+
+
+def bundle_pari_devel(
+    wheel: Path, include_dir: Path, data_files: dict[str, bytes]
+) -> None:
     header_dir = include_dir / "pari"
     if not (header_dir / "pari.h").is_file():
         raise SystemExit(f"PARI headers not found in {header_dir}")
@@ -108,6 +176,7 @@ def bundle_pari_devel(wheel: Path, include_dir: Path) -> None:
             updated[str(arcname)] = header.read_bytes()
     if lib["name"].endswith(".dylib"):
         updated[lib.string] = set_install_name(contents[lib.string], lib["name"])
+    updated.update(data_files)
 
     record_name = next(
         name for name in contents if re.fullmatch(r"[^/]+\.dist-info/RECORD", name)
@@ -139,7 +208,10 @@ def bundle_pari_devel(wheel: Path, include_dir: Path) -> None:
             zout.writestr(info, data)
         zout.writestr(next(i for i in infos if i.filename == record_name), record_data)
     shutil.move(tmp_wheel, wheel)
-    print(f"Bundled PARI {version.group(1)} headers and pari.pc in {wheel.name}")
+    print(
+        f"Bundled PARI {version.group(1)} headers, pari.pc and "
+        f"{len(data_files)} data files in {wheel.name}"
+    )
 
 
 def main() -> None:
@@ -151,15 +223,25 @@ def main() -> None:
         help="directory containing the pari/ directory with the PARI headers",
     )
     parser.add_argument(
+        "--data-archives",
+        type=Path,
+        help=(
+            "directory with local copies of "
+            + ", ".join(f"{package}.tgz" for package in DATA_PACKAGES)
+            + f" (default: download them from {DATA_URL.format('*')})"
+        ),
+    )
+    parser.add_argument(
         "wheels",
         type=Path,
         nargs="+",
         help="wheel files, or directories containing them",
     )
     args = parser.parse_args()
+    data_files = load_data(args.data_archives)
     for path in args.wheels:
         for wheel in sorted(path.glob("*.whl")) if path.is_dir() else [path]:
-            bundle_pari_devel(wheel, args.include_dir)
+            bundle_pari_devel(wheel, args.include_dir, data_files)
 
 
 if __name__ == "__main__":
