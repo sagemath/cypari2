@@ -309,12 +309,93 @@ cdef extern from *:
     """
     #include <pari/pari.h>
     #if PARI_VERSION_CODE >= PARI_VERSION(2,18,1)
-    #define cypari2_initprimetable(M) initprimetable(M, 1UL << 20)
+    /* The product of the primes starts at 3: with a smaller factorlimit,
+     * initprimetable reads past an empty list and factoring crashes. */
+    static void cypari2_initprimetable(ulong M, ulong F)
+    { initprimetable(M, F < 3 ? 3 : F); }
+    /* Bound that the table of primes was built for. maxprime() is the
+     * largest prime below it, so comparing a requested bound with
+     * maxprime() would rebuild the table on every request. */
+    #define cypari2_primes_bound() maxprimelim()
+    /* Largest prime in the product of the primes used by the trial
+     * division. */
+    static ulong cypari2_prodprimes_bound(void)
+    { GEN L = prodprimeslim(); return uel(L, lg(L) - 1); }
+    /* factorlimit of a PARI started without arguments. */
+    #define cypari2_default_factorlimit() (1UL << 20)
     #else
-    #define cypari2_initprimetable(M) initprimetable(M)
+    /* initprimetable takes no factorlimit: it builds the product of the
+     * primes up to the default in force, and does not tell its bound.
+     * Keep it here, 0 while it is not known. */
+    static ulong cypari2_prodlimit = 0;
+    static void cypari2_initprimetable(ulong M, ulong F)
+    {
+      ulong old = GP_DATA->factorlimit;
+      if (F < 3) F = 3;
+      cypari2_prodlimit = 0;
+      GP_DATA->factorlimit = F;
+      initprimetable(M);
+      GP_DATA->factorlimit = old;
+      cypari2_prodlimit = minuu(M, F);
+    }
+    #define cypari2_primes_bound() maxprime()
+    #define cypari2_prodprimes_bound() cypari2_prodlimit
+    #define cypari2_default_factorlimit() (GP_DATA->factorlimit)
     #endif
+    #define cypari2_factorlimit() (GP_DATA->factorlimit)
     """
-    void cypari2_initprimetable(ulong maxnum)
+    void cypari2_initprimetable(ulong maxnum, ulong factorlimit)
+    ulong cypari2_primes_bound()
+    ulong cypari2_prodprimes_bound()
+    ulong cypari2_default_factorlimit()
+    ulong cypari2_factorlimit()
+
+# True from the start of PARI in Pari.__cinit__ until the first
+# Pari.__init__ has replaced the start-up table of primes.
+cdef bint startup_primes = False
+
+
+cdef int build_primes(unsigned long M, unsigned long F) except -1:
+    """
+    Rebuild the table of primes if it lacks primes up to ``M``, or if
+    the product of the primes used by the trial division lacks primes
+    up to ``F``. Otherwise do nothing.
+
+    PARI's factoring code takes the product to hold every prime up to
+    the default ``factorlimit``: a cofactor that is coprime to it and
+    below the square of the bound is returned as a prime. So ``F`` must
+    be covered before ``factorlimit`` is set to it.
+    """
+    cdef unsigned long table = cypari2_primes_bound()
+    cdef unsigned long oldF = cypari2_factorlimit()
+    if uprecprime(F) > cypari2_prodprimes_bound():
+        # The product is cut at the end of the table
+        M = max(M, F)
+    elif M <= table:
+        return 0
+    M = max(M, table)
+
+    # Hardcoded bound in PARI sources (language/forprime.c)
+    if M > 436273289:
+        raise ValueError("Cannot compute primes beyond 436273290")
+
+    try:
+        sig_on()
+        cypari2_initprimetable(M, F)
+        sig_off()
+    except BaseException:
+        # initprimetable replaces the table, the bounds of the product
+        # and the product one after the other: stopped in between (an
+        # interrupt, or the PARI stack overflowing on the product), it
+        # leaves bounds that do not match the product. Build again what
+        # was there.
+        sig_on()
+        cypari2_initprimetable(table, oldF)
+        sig_off()
+        # Before PARI 2.18.1 the default was changed for the call
+        GP_DATA.factorlimit = oldF
+        raise
+    return 0
 
 #################################################################
 # conversions between various real precision models
@@ -482,6 +563,11 @@ cdef class Pari(Pari_auto):
         r"""
         (Re)-initialize the PARI library.
 
+        PARI is started with a small table of primes. ``__init__``
+        builds the requested one, once the PARI stack has its size: the
+        product of the primes up to ``factorlimit`` is computed on that
+        stack.
+
         Tests:
 
         >>> from cypari2.pari_instance import Pari
@@ -494,10 +580,14 @@ cdef class Pari(Pari_auto):
         if avma:
             return
 
-        # Take 1MB as minimal stack. Use maxprime=0, which PARI will
-        # internally increase to some small value like 65537.
-        # (see function initprimes in src/language/forprime.c)
-        pari_init_opts(1000000 * sizeof(long), 0, INIT_DFTm)
+        # Take 1MB as minimal stack. With maxprime = 65537 (the least
+        # table of initprimes in src/language/forprime.c) and no
+        # factorlimit, PARI sets primelimit = factorlimit = 65537; with
+        # maxprime = 0 it would build its default table, and the
+        # product of the primes up to 2^20 with it.
+        pari_init_opts(1000000 * sizeof(long), 65537, INIT_DFTm)
+        global startup_primes
+        startup_primes = True
         after_resize()
 
         # Disable PARI's stack overflow checking which is incompatible
@@ -544,7 +634,9 @@ cdef class Pari(Pari_auto):
         if ep:
             ep.value = <void*>patched_parisizemax
 
-    def __init__(self, size_t size=8000000, size_t sizemax=0, unsigned long maxprime=500000):
+    def __init__(self, size_t size=8000000, size_t sizemax=0,
+                 unsigned long maxprime=500000, factorlimit=None,
+                 **defaults):
         """
         (Re)-Initialize the PARI system.
 
@@ -561,10 +653,26 @@ cdef class Pari(Pari_auto):
           precomputed prime number table which is used for sieving
           algorithms
 
+        - ``factorlimit`` -- (default: PARI's default, `2^{20}`) the
+          bound for trial division in factorization; PARI also
+          computes the product of the primes up to this bound when it
+          starts, so a smaller value makes ``Pari()`` start faster (only
+          with PARI 2.18.1 or later). The gain is for the first
+          ``Pari()`` of the process only: on a PARI that is already
+          initialized, a smaller ``factorlimit`` only changes the
+          default, and a larger one recomputes the product of the
+          primes. The product is computed on the PARI stack, so a large
+          ``factorlimit`` needs a large ``size``. ``maxprime`` alone
+          does not shorten the start-up, since PARI raises the table to
+          ``factorlimit``.
+
+        - ``**defaults`` -- any other PARI default, as with
+          :meth:`default`, e.g. ``factor_proven=0`` or ``nbthreads=1``
+
         When the PARI system is already initialized, the PARI stack is only
         grown if ``size`` is greater than the current stack, and the table
-        of primes is only computed if ``maxprime`` is larger than the current
-        bound.
+        of primes is only computed if ``maxprime`` or ``factorlimit`` is
+        larger than the current bound.
 
         Examples:
 
@@ -585,6 +693,13 @@ cdef class Pari(Pari_auto):
         500000
         >>> Pari(maxprime=20000).default("primelimit")
         20000
+        >>> old = Pari().default("factorlimit")
+        >>> Pari(factorlimit=10000, factor_proven=0).default("factor_proven")
+        0
+        >>> Pari().default("factorlimit")
+        10000
+        >>> Pari(factorlimit=old, factor_proven=1).default("factor_proven")
+        1
 
         For more information about how precision works in the PARI
         interface, see :mod:`cypari2.pari_instance`.
@@ -607,15 +722,34 @@ cdef class Pari(Pari_auto):
            all live objects on the PARI stack are copied to the PARI
            heap (they become so-called clones).
         """
+        # Without factorlimit, a PARI that has just been started gets
+        # PARI's default and a running one keeps its own.
+        global startup_primes
+        cdef unsigned long flimit
+        if factorlimit is not None:
+            flimit = factorlimit
+        elif startup_primes:
+            flimit = cypari2_default_factorlimit()
+        else:
+            flimit = cypari2_factorlimit()
+
         # Increase (but don't decrease) size and sizemax to the
         # requested value
         size = max(size, pari_mainstack.rsize)
         sizemax = max(max(size, pari_mainstack.vsize), sizemax)
         set_pari_stack_size(size, sizemax)
 
-        # Increase the table of primes if needed
+        # Increase the table of primes if needed, then set factorlimit:
+        # the product of the primes has to cover it first.
+        build_primes(maxprime, flimit)
+        if flimit != cypari2_factorlimit():
+            self.default("factorlimit", flimit)
+        # Last: PARI 2.17 raises primelimit to factorlimit when the
+        # latter is set
         GP_DATA.primelimit = maxprime
-        self.init_primes(maxprime)
+        startup_primes = False
+        for key, value in defaults.items():
+            self.default(key, value)
 
         # Initialize some constants
         self.PARI_ZERO = new_gen_noclear(gen_0)
@@ -1061,15 +1195,7 @@ cdef class Pari(Pari_auto):
         ...
         ValueError: Cannot compute primes beyond 436273290
         """
-        # Hardcoded bound in PARI sources (language/forprime.c)
-        if M > 436273289:
-            raise ValueError("Cannot compute primes beyond 436273290")
-
-        if M <= maxprime():
-            return
-        sig_on()
-        cypari2_initprimetable(M)
-        sig_off()
+        build_primes(M, cypari2_factorlimit())
 
     def primes(self, n=None, end=None):
         """
