@@ -8,6 +8,9 @@ after meson has written ``cypari2/pari.pc``, and they rename the library
 ``repair-wheel-command``, and
 
 - adds the PARI headers to the wheel, as ``cypari2/pari/*.h``,
+- on Linux, replaces the hash in the name of the bundled library by the PARI
+  release series, like ``libpari-gmp-tls-cypari2.so.2.19`` (PARI keeps its
+  library compatible within a release series),
 - rewrites ``cypari2/pari.pc`` to point to the bundled library and headers,
 - on macOS, sets the install name of the bundled library to ``@rpath/<name>``.
 
@@ -59,6 +62,31 @@ def record_hash(data: bytes) -> str:
     return "sha256=" + digest.rstrip(b"=").decode()
 
 
+def stable_library_name(name: str, version: str) -> str:
+    """
+    Replace the hash in the name of a Linux library by the PARI release series.
+
+    The ``-cypari2`` part keeps the dynamic linker from mistaking a PARI library
+    of the system for the bundled one.
+
+    >>> stable_library_name("libpari-gmp-tls-723f5447.so.2.19.1", "2.19.1")
+    'libpari-gmp-tls-cypari2.so.2.19'
+    """
+    match = re.fullmatch(r"(?P<stem>libpari.*)-[0-9a-f]{8}\.so[.0-9]*", name)
+    if match is None:
+        raise SystemExit(f"Unexpected name of the bundled PARI library: {name}")
+    series = ".".join(version.split(".")[:2])
+    return f"{match['stem']}-cypari2.so.{series}"
+
+
+def patch_elf(data: bytes, *args: str) -> bytes:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = Path(tmpdir) / "library.so"
+        path.write_bytes(data)
+        subprocess.run(["patchelf", *args, path], check=True)
+        return path.read_bytes()
+
+
 def set_install_name(data: bytes, name: str) -> bytes:
     """Set the install name of a macOS dylib to ``@rpath/<name>`` and re-sign it."""
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -94,12 +122,25 @@ def bundle_pari_devel(wheel: Path, include_dir: Path) -> None:
         raise SystemExit(f"No version found in {PARI_PC}")
 
     updated: dict[str, bytes] = {}
+    lib_name = lib["name"]
+    if not lib_name.endswith(".dylib"):
+        lib_name = stable_library_name(lib["name"], version.group(1))
+        library = contents.pop(lib.string)
+        infos = [info for info in infos if info.filename != lib.string]
+        for name, data in contents.items():
+            if data.startswith(b"\x7fELF") and lib["name"].encode() in data:
+                updated[name] = patch_elf(
+                    data, "--replace-needed", lib["name"], lib_name
+                )
+        updated[f"{lib['libdir']}/{lib_name}"] = patch_elf(
+            library, "--set-soname", lib_name
+        )
     updated[PARI_PC] = PARI_PC_TEMPLATE.format(
         # relative to cypari2/, where pari.pc is
         libdir={"cypari2.libs": "../cypari2.libs", "cypari2/.dylibs": ".dylibs"}[
             lib["libdir"]
         ],
-        name=lib["name"],
+        name=lib_name,
         version=version.group(1),
     ).encode()
     for header in sorted(header_dir.rglob("*")):
@@ -117,6 +158,8 @@ def bundle_pari_devel(wheel: Path, include_dir: Path) -> None:
         for row in csv.reader(io.StringIO(contents[record_name].decode()))
         if row
     }
+    if lib.string not in contents:
+        del records[lib.string]
     for name, data in updated.items():
         records[name] = [name, record_hash(data), str(len(data))]
     record = io.StringIO()
