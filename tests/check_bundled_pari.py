@@ -135,6 +135,12 @@ def main() -> None:
         print("Library compiled against pari.pc shares the PARI library with cypari2")
 
     if sys.platform == "linux":
+        # Projects compiled against pari.pc store this name, so it must only
+        # change with the PARI release series.
+        series = ".".join(map(str, pari.version()[:2]))
+        if library[0].name != f"libpari-gmp-tls-cypari2.so.{series}":
+            raise AssertionError(f"Unexpected name of the PARI library: {library[0]}")
+
         maps = Path("/proc/self/maps").read_text().splitlines()
         loaded = {line.split()[-1] for line in maps if "libpari" in line}
         if loaded != {os.fspath(library[0])}:
